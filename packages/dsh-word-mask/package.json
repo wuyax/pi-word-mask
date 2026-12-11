@@ -1,7 +1,7 @@
 {
   "name": "dsh-word-mask",
   "version": "1.0.0",
-  "description": "DeepSeek Harness (dsh) 文字打码插件：遮盖开发场景常见敏感信息，并仅在白名单本地工具执行前还原",
+  "description": "DeepSeek Harness (dsh) provider-only 文字打码插件：发往 provider 的请求不含明文，并在响应流中为白名单工具还原占位符",
   "type": "module",
   "main": "./dist/index.js",
   "exports": {

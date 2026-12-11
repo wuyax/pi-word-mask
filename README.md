@@ -1,6 +1,9 @@
 # word-mask（pi-agent & DeepSeek Harness 双插件套件）
 
-面向 **`pi-coding-agent`** 与 **DeepSeek Harness (`@deepseek-ai/dsh`)** 的文字打码扩展套件：在文本进入模型上下文、会话日志或发往模型服务商（provider）前，自动将敏感词、密钥凭据、个人隐私信息与内网地址替换为**会话级不透明占位符** `[MASK:<seed>:<seq>]`，并仅在白名单本地工具执行前还原真实值。
+面向 **`pi-coding-agent`** 与 **DeepSeek Harness (`@deepseek-ai/dsh`)** 的文字打码扩展套件：自动将敏感词、密钥凭据、个人隐私信息与内网地址替换为**不透明占位符** `[MASK:<seed>:<seq>]`。
+
+- **pi-agent 插件**：在文本进入模型上下文、会话日志或发往模型服务商（provider）前打码，并仅在白名单本地工具执行前还原真实值。
+- **dsh 插件**：采用 **provider-only** 模式，只保证发往 provider 的请求不含明文；用户输入、系统提示词与历史消息保留明文（工具输出可选打码），工具参数在 provider 响应流中按白名单还原。
 
 仓库采用 Monorepo 结构，构建产物包含两个独立且自包含的插件包：
 
@@ -23,14 +26,15 @@
 完整请求载荷    --[before_provider_request: mask]--> provider（最后一道闸门）
 ```
 
-### DeepSeek Harness (`dsh`) 数据流
+### DeepSeek Harness (`dsh`) 数据流（provider-only）
 
 ```text
-用户输入        --[agent/pre-step: mask]-->           会话日志 & 模型上下文（占位符）
-系统提示词      --[system-prompt/assemble: mask]-->   PromptAssembly（占位符）
-本地工具参数    --[tools/execute: restore]-->         白名单本地工具（仅含占位符时还原真实值）
-本地工具输出    --[tools/post-execute: mask]-->       PostToolDecision（占位符）
-最终请求载荷    --[llm/stream: mask / block / warn]--> provider（最后一道闸门）
+用户输入 / 系统提示词 / 历史消息 / 工具输出
+  --[llm/stream: mask]-->            provider（唯一强制闸门）
+provider 返回的 tool-call 参数
+  --[llm/stream: restore]-->         白名单本地工具（真实参数）
+本地工具输出
+  --[tools/post-execute: mask]-->    模型上下文（可选纵深防御）
 ```
 
 ### 读写文件闭环示例
@@ -38,8 +42,14 @@
 同一明文在当前会话中会复用同一个占位符，因此可以在敏感词被打码的情况下正常修改本地文档：
 
 1. 工具读取文档 `"需用户输入密码"` → 输出打码将 `"密码"` 替换为 `[MASK:a1b2c3:1]`，模型看到 `"需用户输入[MASK:a1b2c3:1]"`。
-2. 用户发送指令 `"把「需用户输入密码」改为「需要用户输入密码」"` → 输入打码复用同一占位符，模型看到 `"把「需用户输入[MASK:a1b2c3:1]」改为「需要用户输入[MASK:a1b2c3:1]」"`。
-3. 模型调用 `edit` / `write` → 命中白名单后在本地工具执行前将占位符还原为 `"密码"`，最终准确匹配并写入 `"需要用户输入密码"`。
+2. 用户发送指令 `"把「需用户输入密码」改为「需要用户输入密码」"`：
+   - `pi`：输入打码复用同一占位符，模型看到 `"把「需用户输入[MASK:a1b2c3:1]」改为「需要用户输入[MASK:a1b2c3:1]」"`。
+   - `dsh`：用户输入保留明文；模型从工具输出中拿到占位符，并在 `edit` 参数里复用。
+3. 模型调用 `edit` / `write`：
+   - `pi`：命中白名单后在本地工具执行前将占位符还原为 `"密码"`。
+   - `dsh`：插件在 provider 响应流里、仅对白名单工具还原 tool-call 参数，然后交给本地工具执行。
+
+最终都能准确匹配并写入 `"需要用户输入密码"`。
 
 ---
 
@@ -108,12 +118,12 @@ dsh plugin --profile web add ./packages/dsh-word-mask
 | `enabled` | `boolean` | `true` | 扩展总开关。 |
 | `terms` | `string[] \| Record<string, string>` | 内置 29 词 | 传入 `string[]` 时**覆盖**默认字面词表（`[]` 可清空）；省略时使用 `DEFAULT_TERMS`。同时兼容旧版对象格式及 `dictionary` 字段（值为 `""` 可禁用对应默认词）。 |
 | `extraTerms` | `string[]` | `[]` | 在默认词表或 `terms` 基础上追加敏感词（大小写不敏感去重）。 |
-| `restoreTools` | `string[]` | 见各插件默认 | 允许在执行前将占位符还原为真实值的本地工具白名单。 |
-| `restoreToolArgs` | `boolean` | `true` | 是否启用白名单工具参数自动还原（在 `dsh` 中设为 `false` 可退化为纯打码模式）。 |
-| `llmGuardMode` | `"mask" \| "block" \| "warn"` | `"mask"` | `dsh` `llm/stream` 最后一道闸门发现未打码敏感信息时的策略。 |
+| `restoreTools` | `string[]` | 见各插件默认 | 白名单本地工具。`pi` 在执行前还原参数；`dsh` 在 provider 响应流中还原 tool-call 参数。 |
+| `restoreToolArgs` | `boolean` | `true` | 是否启用白名单工具参数还原（在 `dsh` 中设为 `false` 时，tool-call 参数保持占位符）。 |
+| `llmGuardMode` | `"mask" \| "block" \| "warn"` | `"mask"` | `dsh` `llm/stream` 闸门策略。`warn` 也会打码，不再放行明文。 |
 | `disabledRules` | `string[]` | `[]` | 按规则 `id` 禁用指定内置规则或追加规则。 |
 | `extraRules` | `PatternRule[]` | `[]` | 追加自定义正则规则；加载时会预检嵌套/叠加量词以防灾难性回溯。 |
-| `mask` | `object` | 全部 `true` | 分阶段开关：`input`、`toolResults`、`context`、`systemPrompt`、`payload`。 |
+| `mask` | `object` | 全部 `true` | 分阶段开关：`input`、`toolResults`、`context`、`systemPrompt`、`payload`。`dsh` 只使用 `toolResults`；`llm/stream` 闸门固定开启。 |
 | `maxVaultSize` | `number` | `1000` | 占位符保管库最大容量（最小有效值为 `10`），超出后按 FIFO 淘汰最早条目。 |
 
 ---

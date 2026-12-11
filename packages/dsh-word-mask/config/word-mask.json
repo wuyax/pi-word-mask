@@ -54,11 +54,7 @@
   "disabledRules": [],
   "extraRules": [],
   "mask": {
-    "input": true,
-    "toolResults": true,
-    "context": true,
-    "systemPrompt": true,
-    "payload": true
+    "toolResults": true
   },
   "maxVaultSize": 1000
 }

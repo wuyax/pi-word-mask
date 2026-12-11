@@ -1,7 +1,7 @@
 {
   "name": "word-mask-monorepo",
   "version": "1.0.0",
-  "description": "面向 pi-agent 与 DeepSeek Harness (dsh) 的文字打码插件套件：遮盖开发场景常见敏感信息，并仅在白名单本地工具执行前还原",
+  "description": "面向 pi-agent 的完整打码插件与 DeepSeek Harness 的 provider-only 打码插件套件",
   "type": "module",
   "private": true,
   "workspaces": [

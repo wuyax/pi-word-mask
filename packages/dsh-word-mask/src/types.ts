@@ -3,6 +3,7 @@ import type { WordMaskConfig } from "../../core/src/index.ts";
 export interface ContentBlock {
   type: string;
   text?: string;
+  arguments?: string;
   [key: string]: unknown;
 }
 
@@ -12,86 +13,79 @@ export interface UserMessage {
   [key: string]: unknown;
 }
 
-export interface PreStepPayload {
-  messages: readonly UserMessage[];
-  turn: number;
-  step: number;
-  signal: AbortSignal;
-  modelSelection?: unknown;
-}
-
-export type PreStepDecision =
-  | { kind: "reject" }
-  | { kind: "enter"; messages: UserMessage[] };
-
-export interface AssembledSection {
-  name: string;
-  order?: number;
-  text: string;
-  complete?: boolean;
-  [key: string]: unknown;
-}
-
-export interface AssembledContext {
-  name?: string;
-  id?: string;
-  role?: string;
-  type?: string;
-  text?: string;
-  content?: unknown;
-  [key: string]: unknown;
-}
-
-export interface PromptAssembly {
-  sections?: AssembledSection[];
-  contexts?: Array<string | AssembledContext>;
-  tools?: Array<Record<string, unknown>>;
-  variables?: Record<string, string>;
-  [key: string]: unknown;
-}
-
-export interface AssembleContext {
-  scope?: unknown;
-  signal?: AbortSignal;
-  [key: string]: unknown;
-}
-
-export interface ToolOutputDefinition {
-  schema?: unknown;
-  render?: (args: Record<string, unknown>, value: unknown) => ContentBlock[] | string;
-}
-
-export interface ToolDefinition {
+export interface ToolSchemaLike {
   name: string;
   description?: string;
   parameters?: unknown;
-  output?: ToolOutputDefinition;
-  execute: (
-    args: Record<string, unknown>,
-    exec: ToolDispatchExecution
-  ) => Promise<unknown> | unknown;
-  finalizeContent?: (exec: ToolExecution, result: ToolExecutionResult) => ContentBlock[] | undefined;
+  [key: string]: unknown;
 }
 
+export interface ToolHistoryLike {
+  tools?: ToolSchemaLike[];
+  updates?: Array<{
+    messageId?: unknown;
+    additions?: ToolSchemaLike[];
+    [key: string]: unknown;
+  }>;
+  [key: string]: unknown;
+}
+
+export interface GenerateOptions {
+  provider: string;
+  model: string;
+  messages: Array<Record<string, unknown>>;
+  system?: string;
+  tools?: ToolSchemaLike[];
+  toolHistory?: ToolHistoryLike;
+  temperature?: number;
+  maxTokens?: number;
+  stop?: string[];
+  signal?: AbortSignal;
+  sessionId?: string;
+  purpose?: string;
+  [key: string]: unknown;
+}
+
+export interface StreamChunk {
+  type: string;
+  reason?: {
+    kind: string;
+    message?: string;
+    failure?: {
+      message: string;
+      code: string;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
+  block?: ContentBlock;
+  [key: string]: unknown;
+}
+
+export interface LlmRuntimeLike {
+  stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>;
+}
+
+/**
+ * `tools/post-execute` 只读执行对象的最小形状。
+ * DSH 的 `ToolDispatchExecution` / `ToolRunContext` 不提供 `definition`，
+ * 这里也不再声明它。
+ */
 export interface ToolExecution {
   readonly name: string;
-  readonly arguments: Record<string, unknown>;
-  readonly definition?: ToolDefinition;
-  readonly callId?: string;
-  readonly rootCallId?: string;
-  readonly token?: symbol;
-  readonly parent?: symbol;
-  readonly agent?: unknown;
+  readonly arguments: unknown;
   readonly signal: AbortSignal;
-}
-
-export interface ToolDispatchExecution extends Omit<ToolExecution, "signal"> {
-  signal: AbortSignal;
+  [key: string]: unknown;
 }
 
 export interface ToolFailure {
   message: string;
   code?: string;
+  info?: {
+    name: string;
+    code: string;
+    reason?: string;
+  };
   [key: string]: unknown;
 }
 
@@ -137,32 +131,6 @@ export type PostToolDecision =
       additionalContexts?: UserMessage[];
     };
 
-export interface GenerateOptions {
-  provider: string;
-  model: string;
-  messages: Array<Record<string, unknown>>;
-  system?: string;
-  tools?: Array<{ name: string; description?: string; [key: string]: unknown }>;
-  toolHistory?: unknown;
-  temperature?: number;
-  maxTokens?: number;
-  stop?: string[];
-  signal?: AbortSignal;
-  sessionId?: string;
-  purpose?: string;
-  [key: string]: unknown;
-}
-
-export interface StreamChunk {
-  type: string;
-  reason?: { kind: string; message?: string; [key: string]: unknown };
-  [key: string]: unknown;
-}
-
-export interface LlmRuntimeLike {
-  stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>;
-}
-
 export interface CommandInvocation {
   agent?: unknown;
   rawInput?: string;
@@ -194,6 +162,8 @@ export interface LoggerLike {
 
 export interface CordisContextLike {
   on: (event: string, listener: (...args: any[]) => any) => (() => void) | void;
+  /** Cordis 的可选 service 访问方式；直接读 ctx.commands 会在未 inject 时抛错。 */
+  get?: (name: string) => unknown;
   commands?: CommandsServiceLike;
   llm?: LlmRuntimeLike;
   logger?: LoggerLike;

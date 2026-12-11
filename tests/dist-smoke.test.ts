@@ -54,10 +54,22 @@ test("pi-word-mask 与 dsh-word-mask 编译产物 dist/index.js 自包含且可�
   assert.equal(piInputRes.action, "transform");
   assert.doesNotMatch(piInputRes.text, /密码/);
 
-  // dsh-word-mask dist 冒烟测试
+  // dsh-word-mask dist 冒烟测试：provider-only 闸门
   const dshCfg = path.join(tempDir, "dsh.json");
   fs.writeFileSync(dshCfg, JSON.stringify({ enabled: true }), "utf-8");
   const dshListeners = new Map<string, any>();
+  const sent: any[] = [];
+  const finishOnly = () => ({
+    async *[Symbol.asyncIterator]() {
+      yield { type: "finish", reason: { kind: "stop" } };
+    },
+  });
+  const dshLlm = {
+    stream(opts: any) {
+      sent.push(opts);
+      return finishOnly();
+    },
+  };
   dshMod.apply(
     {
       on(event: string, fn: any) {
@@ -66,13 +78,27 @@ test("pi-word-mask 与 dsh-word-mask 编译产物 dist/index.js 自包含且可�
       commands: {
         register() {},
       },
+      llm: dshLlm,
+      logger: { warn() {} },
     },
     { configPath: dshCfg }
   );
-  const preStep = await dshListeners.get("agent/pre-step")(
-    {},
-    async () => ({ kind: "enter", messages: [{ role: "user", content: "我的密码" }] })
+  assert.equal(dshListeners.has("agent/pre-step"), false);
+  assert.equal(dshListeners.has("system-prompt/assemble"), false);
+  assert.equal(dshListeners.has("tools/execute"), false);
+
+  const dshStream = dshListeners.get("llm/stream").call(
+    dshLlm,
+    {
+      provider: "deepseek",
+      model: "deepseek-chat",
+      messages: [{ role: "user", content: "我的密码" }],
+    },
+    finishOnly
   );
-  assert.equal(preStep.kind, "enter");
-  assert.doesNotMatch(preStep.messages[0].content, /密码/);
+  for await (const _chunk of dshStream) {
+    // drain
+  }
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(JSON.stringify(sent[0]), /密码/);
 });

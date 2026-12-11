@@ -11,10 +11,8 @@ import type {
   GenerateOptions,
   LlmRuntimeLike,
   PostToolDecision,
-  PreStepDecision,
-  PromptAssembly,
   StreamChunk,
-  ToolDispatchExecution,
+  ToolExecution,
   ToolExecutionResult,
 } from "../packages/dsh-word-mask/src/types.ts";
 
@@ -31,6 +29,21 @@ function deepFreeze<T>(obj: T): T {
     deepFreeze(val);
   }
   return obj;
+}
+
+function asyncIterableOf(chunks: readonly StreamChunk[]): AsyncIterable<StreamChunk> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const chunk of chunks) yield chunk;
+    },
+  };
+}
+
+function defaultResponse(): AsyncIterable<StreamChunk> {
+  return asyncIterableOf([
+    { type: "block-start", index: 0, blockType: "text" },
+    { type: "finish", reason: { kind: "stop" } },
+  ]);
 }
 
 function setupDshPlugin(
@@ -50,6 +63,7 @@ function setupDshPlugin(
   const commands = new Map<string, CommandRegistration>();
   const warnings: string[] = [];
   const llmSentOptions: GenerateOptions[] = [];
+  let responseFactory: () => AsyncIterable<StreamChunk> = defaultResponse;
 
   const runWaterfall = (event: string, args: unknown[], terminal: (...a: any[]) => any) => {
     const list = listeners.get(event) ?? [];
@@ -66,12 +80,7 @@ function setupDshPlugin(
     stream(opts: GenerateOptions) {
       return runWaterfall("llm/stream", [opts], (finalOpts: GenerateOptions) => {
         llmSentOptions.push(finalOpts);
-        return {
-          async *[Symbol.asyncIterator](): AsyncIterator<StreamChunk> {
-            yield { type: "block-start", index: 0, blockType: "text" };
-            yield { type: "finish", reason: { kind: "stop" } };
-          },
-        };
+        return responseFactory();
       });
     },
   };
@@ -108,31 +117,15 @@ function setupDshPlugin(
   return {
     configPath,
     commands,
+    listeners,
     warnings,
     llmSentOptions,
     llmRuntime,
-    emitPreStep(messages: any[]) {
-      return runWaterfall(
-        "agent/pre-step",
-        [{ messages, turn: 1, step: 1, signal: new AbortController().signal }],
-        (payload: { messages: any[] }): PreStepDecision => ({
-          kind: "enter",
-          messages: payload.messages,
-        })
-      ) as Promise<PreStepDecision>;
-    },
-    emitSystemPromptAssemble(assembly: PromptAssembly) {
-      return runWaterfall(
-        "system-prompt/assemble",
-        [assembly, {}],
-        (a: PromptAssembly) => a
-      ) as Promise<PromptAssembly>;
-    },
-    emitToolsExecute(exec: ToolDispatchExecution, fallback: () => Promise<ToolExecutionResult>) {
-      return runWaterfall("tools/execute", [exec], fallback) as Promise<ToolExecutionResult>;
+    setResponse(factory: () => AsyncIterable<StreamChunk>) {
+      responseFactory = factory;
     },
     emitPostExecute(
-      exec: ToolDispatchExecution,
+      exec: ToolExecution,
       result: ToolExecutionResult,
       terminalDecision: PostToolDecision = { kind: "accept" }
     ) {
@@ -152,6 +145,91 @@ async function collectChunks(stream: AsyncIterable<StreamChunk>): Promise<Stream
   }
   return out;
 }
+
+function makeDirtyOptions() {
+  return deepFreeze({
+    provider: "deepseek",
+    model: "deepseek-chat",
+    sessionId: "session-1",
+    system: "system 密码",
+    messages: [
+      { role: "user", id: "msg-1", content: "用户密码" },
+      {
+        role: "assistant",
+        id: "msg-2",
+        content: [
+          {
+            type: "tool-call",
+            id: "call-1",
+            name: "edit",
+            arguments: JSON.stringify({ oldText: "密码" }),
+          },
+        ],
+      },
+    ],
+    tools: [
+      {
+        name: "check_password",
+        description: "检查密码",
+        parameters: {
+          type: "object",
+          properties: {
+            password: {
+              type: "string",
+              description: "密码",
+              default: "密码",
+            },
+          },
+        },
+      },
+    ],
+    toolHistory: {
+      tools: [
+        {
+          name: "check_password",
+          description: "密码",
+          parameters: { type: "object" },
+        },
+      ],
+      updates: [
+        {
+          messageId: "msg-1",
+          additions: [
+            {
+              name: "check_password",
+              description: "密码",
+              parameters: { type: "object" },
+            },
+          ],
+        },
+      ],
+    },
+    stop: ["密码"],
+    signal: new AbortController().signal,
+  });
+}
+
+function extractMaskToken(text: string): string {
+  const match = text.match(/\[MASK:[^\]]+\]/);
+  assert.ok(match, `expected a mask token in: ${text}`);
+  return match![0];
+}
+
+test("Cordis 可选 service 访问：ctx 没有 commands/llm 属性也不会在 apply 时抛错", () => {
+  const ctx = {
+    on() {},
+    get(name: string) {
+      if (name === "commands") return { register() {} };
+      if (name === "logger") return { warn() {} };
+      return undefined;
+    },
+  };
+  assert.doesNotThrow(() =>
+    apply(ctx as unknown as CordisContextLike, {
+      configPath: path.join(tempDir, "get-only-config.json"),
+    })
+  );
+});
 
 test("插件元信息与默认配置路径优先级正确", () => {
   assert.equal(pluginName, "dsh-word-mask");
@@ -178,207 +256,195 @@ test("插件元信息与默认配置路径优先级正确", () => {
   }
 });
 
-test("DSH 全链路闭环：post-execute 打码、pre-step 复用占位符、tools/execute 冻结参数还原、非白名单不还原", async () => {
+test("provider-only：插件只注册 llm/stream 与 tools/post-execute，不再改写用户输入或系统提示词", () => {
   const dsh = setupDshPlugin();
+  assert.ok(dsh.listeners.has("llm/stream"));
+  assert.ok(dsh.listeners.has("tools/post-execute"));
+  assert.equal(dsh.listeners.has("agent/pre-step"), false);
+  assert.equal(dsh.listeners.has("system-prompt/assemble"), false);
+  assert.equal(dsh.listeners.has("tools/execute"), false);
+});
 
-  // 1. tools/post-execute 对 read 工具输出打码
-  const readExec: ToolDispatchExecution = {
-    name: "read",
-    arguments: deepFreeze({ path: "README.md" }),
-    signal: new AbortController().signal,
+test("llm/stream 打码 system、messages、tools、toolHistory、stop 并保留结构字段", async () => {
+  const dsh = setupDshPlugin();
+  const options = makeDirtyOptions();
+
+  const chunks = await collectChunks(dsh.llmRuntime.stream(options));
+  assert.equal(chunks[chunks.length - 1].reason?.kind, "stop");
+
+  const sent = dsh.llmSentOptions[0];
+  assert.ok(sent);
+  assert.notEqual(sent as unknown, options);
+  assert.equal(sent.provider, "deepseek");
+  assert.equal(sent.model, "deepseek-chat");
+  assert.equal(sent.sessionId, "session-1");
+  assert.equal(sent.signal, options.signal);
+
+  assert.doesNotMatch(sent.system!, /密码/);
+
+  const firstMessage = sent.messages[0] as { role: string; id: string; content: string };
+  assert.equal(firstMessage.role, "user");
+  assert.equal(firstMessage.id, "msg-1");
+  assert.doesNotMatch(firstMessage.content, /密码/);
+
+  const secondMessage = sent.messages[1] as {
+    role: string;
+    id: string;
+    content: Array<{ type: string; name: string; arguments: string }>;
   };
-  const postDecision = await dsh.emitPostExecute(readExec, {
-    isError: false,
-    value: { content: "需用户输入密码" },
-    content: [{ type: "text", text: "需用户输入密码" }],
-  });
-  assert.equal(postDecision.kind, "accept");
-  assert.ok("content" in postDecision && postDecision.content);
-  const maskedDocText = postDecision.content![0].text!;
-  assert.match(maskedDocText, /^需用户输入\[MASK:[A-Za-z0-9_]+:\d+\]$/);
-  const placeholder = maskedDocText.replace("需用户输入", "");
+  assert.equal(secondMessage.role, "assistant");
+  assert.equal(secondMessage.id, "msg-2");
+  assert.equal(secondMessage.content[0].type, "tool-call");
+  assert.equal(secondMessage.content[0].name, "edit");
+  assert.doesNotMatch(secondMessage.content[0].arguments, /密码/);
 
-  // 2. agent/pre-step 对用户输入打码并复用同一占位符，同时保留 role 等结构字段
-  const preStep = await dsh.emitPreStep([
-    { role: "user", content: "请把「需用户输入密码」修改为「需要用户输入密码」" },
-  ]);
-  assert.equal(preStep.kind, "enter");
-  if (preStep.kind === "enter") {
-    assert.equal(preStep.messages[0].role, "user");
-    assert.equal(
-      preStep.messages[0].content,
-      `请把「需用户输入${placeholder}」修改为「需要用户输入${placeholder}」`
-    );
-  }
+  assert.equal(sent.tools![0].name, "check_password");
+  assert.doesNotMatch(sent.tools![0].description!, /密码/);
+  assert.doesNotMatch(JSON.stringify(sent.tools![0].parameters), /密码/);
 
-  // 3. tools/execute 对深度冻结的 edit 参数还原真实值后再执行 definition.execute
-  let executedArgs: Record<string, unknown> | undefined;
-  let nextCalled = false;
-  const frozenEditArgs = deepFreeze({
-    path: "README.md",
-    oldText: `需用户输入${placeholder}`,
-    newText: `需要用户输入${placeholder}`,
-  });
-  const editRes = await dsh.emitToolsExecute(
-    {
-      name: "edit",
-      arguments: frozenEditArgs,
-      signal: new AbortController().signal,
-      definition: {
-        name: "edit",
-        output: {
-          render: (args, value) => [
-            { type: "text", text: `edited ${args.path}: ${JSON.stringify(value)}` },
-          ],
-        },
-        execute: async (args) => {
-          executedArgs = args;
-          return { ok: true };
-        },
-      },
-    },
-    async () => {
-      nextCalled = true;
-      return { isError: false, value: null, content: [] };
-    }
-  );
-  assert.equal(nextCalled, false);
-  assert.equal(editRes.isError, false);
-  assert.deepEqual(executedArgs, {
-    path: "README.md",
-    oldText: "需用户输入密码",
-    newText: "需要用户输入密码",
-  });
-  // 原冻结对象未被修改
-  assert.equal(frozenEditArgs.oldText, `需用户输入${placeholder}`);
+  assert.doesNotMatch(JSON.stringify(sent.toolHistory), /密码/);
+  assert.doesNotMatch(JSON.stringify(sent.stop), /密码/);
 
-  // 4. 不含占位符的白名单工具直接透传 next()
-  let plainNextCalled = false;
-  await dsh.emitToolsExecute(
-    {
-      name: "read",
-      arguments: deepFreeze({ path: "package.json" }),
-      signal: new AbortController().signal,
-      definition: {
-        name: "read",
-        execute: async () => {
-          throw new Error("should not bypass next()");
-        },
-      },
-    },
-    async () => {
-      plainNextCalled = true;
-      return { isError: false, value: "ok", content: [{ type: "text", text: "ok" }] };
-    }
-  );
-  assert.equal(plainNextCalled, true);
-
-  // 5. 伪造/未知占位符的白名单工具透传 next()（不还原、不短接）
-  let forgedArgsSeen: unknown;
-  await dsh.emitToolsExecute(
-    {
-      name: "bash",
-      arguments: deepFreeze({ command: "echo [MASK:forged:999]" }),
-      signal: new AbortController().signal,
-      definition: {
-        name: "bash",
-        execute: async () => {
-          throw new Error("should not bypass next()");
-        },
-      },
-    },
-    async () => {
-      forgedArgsSeen = "echo [MASK:forged:999]";
-      return { isError: false, value: "ok", content: [{ type: "text", text: "ok" }] };
-    }
-  );
-  assert.equal(forgedArgsSeen, "echo [MASK:forged:999]");
-
-  // 6. 非白名单工具（如 mcp_fetch）不还原参数，原样透传 next()
-  let mcpReceived: string | undefined;
-  await dsh.emitToolsExecute(
-    {
-      name: "mcp_fetch",
-      arguments: deepFreeze({ url: `https://example.com?q=${placeholder}` }),
-      signal: new AbortController().signal,
-      definition: {
-        name: "mcp_fetch",
-        execute: async () => {
-          throw new Error("should not bypass next()");
-        },
-      },
-    },
-    async () => {
-      mcpReceived = `https://example.com?q=${placeholder}`;
-      return { isError: false, value: "ok", content: [{ type: "text", text: "ok" }] };
-    }
-  );
-  assert.equal(mcpReceived, `https://example.com?q=${placeholder}`);
+  // 原始 deepFreeze 对象不能被修改
+  assert.equal(options.system, "system 密码");
+  assert.match(JSON.stringify(options.messages), /密码/);
 });
 
-test("restoreToolArgs: false 时关闭参数还原，tools/execute 原样透传 next()", async () => {
-  const dsh = setupDshPlugin({ restoreToolArgs: false });
-  const preStep = await dsh.emitPreStep([{ role: "user", content: "密码" }]);
-  assert.equal(preStep.kind, "enter");
-  const placeholder = preStep.kind === "enter" ? String(preStep.messages[0].content) : "";
+test("warn 模式也不再放行明文，只是额外记录警告", async () => {
+  const dsh = setupDshPlugin({ llmGuardMode: "warn" });
+  await collectChunks(dsh.llmRuntime.stream(makeDirtyOptions()));
 
-  let passedToNext = false;
-  await dsh.emitToolsExecute(
-    {
-      name: "write",
-      arguments: deepFreeze({ path: "a.txt", content: placeholder }),
-      signal: new AbortController().signal,
-      definition: {
-        name: "write",
-        execute: async () => {
-          throw new Error("should not restore when restoreToolArgs=false");
-        },
-      },
-    },
-    async () => {
-      passedToNext = true;
-      return { isError: false, value: "ok", content: [{ type: "text", text: "ok" }] };
-    }
-  );
-  assert.equal(passedToNext, true);
+  assert.equal(dsh.llmSentOptions.length, 1);
+  assert.doesNotMatch(JSON.stringify(dsh.llmSentOptions[0]), /密码/);
+  assert.equal(dsh.warnings.length, 1);
+  assert.match(dsh.warnings[0], /warn/);
 });
 
-test("system-prompt/assemble 打码 sections/contexts/variables 并保留 section 元数据", async () => {
+test("block 模式返回带 failure 的合法 finish chunk 且不调用 provider", async () => {
+  const dsh = setupDshPlugin({ llmGuardMode: "block" });
+  const chunks = await collectChunks(dsh.llmRuntime.stream(makeDirtyOptions()));
+
+  assert.equal(dsh.llmSentOptions.length, 0);
+  assert.equal(chunks[0].type, "finish");
+  assert.equal(chunks[0].reason?.kind, "error");
+  assert.equal(chunks[0].reason?.failure?.code, "WORD_MASK_BLOCKED");
+  assert.ok(chunks[0].reason?.failure?.message);
+});
+
+test("mask.payload=false 仍会强制走 llm/stream 闸门，避免配置失误外泄", async () => {
+  const dsh = setupDshPlugin({ mask: { payload: false } });
+  await collectChunks(dsh.llmRuntime.stream(makeDirtyOptions()));
+
+  assert.equal(dsh.llmSentOptions.length, 1);
+  assert.doesNotMatch(JSON.stringify(dsh.llmSentOptions[0]), /密码/);
+});
+
+test("llm/stream 在白名单工具的 tool-call 参数中还原占位符", async () => {
   const dsh = setupDshPlugin();
-  const assembled = await dsh.emitSystemPromptAssemble({
-    sections: [
-      { name: "password_section", order: 10, complete: false, text: "系统密码: 12345678" },
-      { name: "clean_section", order: 20, complete: true, text: "普通说明" },
-    ],
-    contexts: [
-      "联系人 13800000000",
-      { id: "ctx-1", role: "system", name: "secret_ctx", text: "dev@example.com" },
-    ],
-    variables: {
-      dbUrl: "postgres://u:p@db.example.internal:5432/app",
-      cwd: "/workspace",
-    },
-  });
+  const cmd = dsh.commands.get("word-mask");
+  assert.ok(cmd);
+  const testResult = await cmd!.handler({ rawInput: "test 密码" });
+  const token = extractMaskToken(testResult.text ?? "");
 
-  assert.equal(assembled.sections![0].name, "password_section");
-  assert.equal(assembled.sections![0].order, 10);
-  assert.equal(assembled.sections![0].complete, false);
-  assert.doesNotMatch(assembled.sections![0].text, /密码|12345678/);
-  assert.equal(assembled.sections![1].text, "普通说明");
+  dsh.setResponse(() =>
+    asyncIterableOf([
+      { type: "block-start", index: 0, blockType: "tool-call" },
+      {
+        type: "block-end",
+        index: 0,
+        block: {
+          type: "tool-call",
+          id: "call-1",
+          name: "edit",
+          arguments: JSON.stringify({ oldText: `before-${token}-after` }),
+        },
+      },
+      { type: "finish", reason: { kind: "stop" } },
+    ])
+  );
 
-  assert.doesNotMatch(String(assembled.contexts![0]), /13800000000/);
-  const ctxObj = assembled.contexts![1] as Record<string, unknown>;
-  assert.equal(ctxObj.id, "ctx-1");
-  assert.equal(ctxObj.name, "secret_ctx");
-  assert.doesNotMatch(String(ctxObj.text), /dev@example\.com/);
+  // 用一条脏请求走“重新调度 + 外层包装响应流”的主路径
+  const chunks = await collectChunks(
+    dsh.llmRuntime.stream({
+      provider: "deepseek",
+      model: "deepseek-chat",
+      system: "系统密码",
+      messages: [{ role: "user", content: "ordinary text" }],
+    })
+  );
 
-  assert.doesNotMatch(assembled.variables!.dbUrl, /db\.example\.internal/);
-  assert.equal(assembled.variables!.cwd, "/workspace");
+  assert.doesNotMatch(String(dsh.llmSentOptions[0].system), /密码/);
+  const blockEnd = chunks.find((chunk) => chunk.type === "block-end");
+  assert.ok(blockEnd?.block);
+  const args = JSON.parse(String(blockEnd!.block!.arguments)) as { oldText: string };
+  assert.equal(args.oldText, "before-密码-after");
 });
 
-test("tools/post-execute 正确处理 accept(value)、accept(content)、block(feedback) 与 additionalContexts", async () => {
+test("不在白名单或关闭 restoreToolArgs 时，tool-call 参数保持占位符", async () => {
   const dsh = setupDshPlugin();
-  const exec: ToolDispatchExecution = {
+  const cmd = dsh.commands.get("word-mask");
+  const testResult = await cmd!.handler({ rawInput: "test 密码" });
+  const token = extractMaskToken(testResult.text ?? "");
+
+  dsh.setResponse(() =>
+    asyncIterableOf([
+      {
+        type: "block-end",
+        index: 0,
+        block: {
+          type: "tool-call",
+          id: "call-1",
+          name: "mcp_fetch",
+          arguments: JSON.stringify({ url: `https://example.com?q=${token}` }),
+        },
+      },
+      { type: "finish", reason: { kind: "stop" } },
+    ])
+  );
+
+  const chunks = await collectChunks(
+    dsh.llmRuntime.stream({
+      provider: "deepseek",
+      model: "deepseek-chat",
+      messages: [{ role: "user", content: "ordinary text" }],
+    })
+  );
+  const blockEnd = chunks.find((chunk) => chunk.type === "block-end");
+  assert.match(String(blockEnd!.block!.arguments), /\[MASK:/);
+
+  const disabledRestore = setupDshPlugin({ restoreToolArgs: false });
+  const disabledCmd = disabledRestore.commands.get("word-mask");
+  const disabledTest = await disabledCmd!.handler({ rawInput: "test 密码" });
+  const disabledToken = extractMaskToken(disabledTest.text ?? "");
+  disabledRestore.setResponse(() =>
+    asyncIterableOf([
+      {
+        type: "block-end",
+        index: 0,
+        block: {
+          type: "tool-call",
+          id: "call-1",
+          name: "edit",
+          arguments: JSON.stringify({ oldText: disabledToken }),
+        },
+      },
+      { type: "finish", reason: { kind: "stop" } },
+    ])
+  );
+  const disabledChunks = await collectChunks(
+    disabledRestore.llmRuntime.stream({
+      provider: "deepseek",
+      model: "deepseek-chat",
+      messages: [{ role: "user", content: "ordinary text" }],
+    })
+  );
+  const disabledBlockEnd = disabledChunks.find((chunk) => chunk.type === "block-end");
+  assert.match(String(disabledBlockEnd!.block!.arguments), /\[MASK:/);
+});
+
+test("tools/post-execute 仍会对工具输出打码，严守 PostToolDecision 互斥约束", async () => {
+  const dsh = setupDshPlugin();
+  const exec: ToolExecution = {
     name: "bash",
     arguments: {},
     signal: new AbortController().signal,
@@ -389,7 +455,6 @@ test("tools/post-execute 正确处理 accept(value)、accept(content)、block(fe
     content: [{ type: "text", text: "ok" }],
   };
 
-  // 1. accept(value) — 必须只返回 value，不能同时带 content
   const valueDecision = await dsh.emitPostExecute(exec, baseResult, {
     kind: "accept",
     value: { secret: "mySecretValue", token: "ghp_" + "A".repeat(36) },
@@ -402,7 +467,6 @@ test("tools/post-execute 正确处理 accept(value)、accept(content)、block(fe
   assert.doesNotMatch(valObj.token, /ghp_/);
   assert.doesNotMatch(String(valueDecision.additionalContexts![0].content), /密码/);
 
-  // 2. accept(content) — 只返回 content，不带 value
   const contentDecision = await dsh.emitPostExecute(exec, baseResult, {
     kind: "accept",
     content: [{ type: "text", text: "输出包含 dev@example.com" }],
@@ -411,7 +475,6 @@ test("tools/post-execute 正确处理 accept(value)、accept(content)、block(fe
   assert.equal("value" in contentDecision ? contentDecision.value : undefined, undefined);
   assert.doesNotMatch((contentDecision as { content: any[] }).content[0].text, /dev@example\.com/);
 
-  // 3. block(feedback)
   const blockDecision = await dsh.emitPostExecute(exec, baseResult, {
     kind: "block",
     feedback: [{ type: "text", text: "禁止输出密码字段" }],
@@ -422,126 +485,44 @@ test("tools/post-execute 正确处理 accept(value)、accept(content)、block(fe
   }
 });
 
-test("tools/execute 异常与 signal 中止归一化为 ToolExecutionFailure", async () => {
-  const dsh = setupDshPlugin();
-  const preStep = await dsh.emitPreStep([{ role: "user", content: "密码" }]);
-  const placeholder = preStep.kind === "enter" ? String(preStep.messages[0].content) : "";
-
-  const errRes = await dsh.emitToolsExecute(
+test("llm/stream 在 mask 模式下若宿主未提供 runtime.stream，则 fail-closed 且错误流合法", async () => {
+  const listeners = new Map<string, Array<(...args: any[]) => any>>();
+  const warnings: string[] = [];
+  apply(
     {
-      name: "bash",
-      arguments: deepFreeze({ command: `echo ${placeholder}` }),
-      signal: new AbortController().signal,
-      definition: {
-        name: "bash",
-        execute: async () => {
-          throw new Error("command failed");
+      on(event, fn) {
+        const list = listeners.get(event) ?? [];
+        list.push(fn);
+        listeners.set(event, list);
+      },
+      logger: {
+        warn(msg: unknown) {
+          warnings.push(String(msg));
         },
       },
     },
-    async () => ({ isError: false, value: null, content: [] })
+    { configPath: path.join(tempDir, "nonexistent-failclosed.json") }
   );
-  assert.equal(errRes.isError, true);
-  if (errRes.isError) {
-    assert.equal(errRes.error.message, "command failed");
-    assert.equal(errRes.content[0].text, "command failed");
-  }
 
-  const controller = new AbortController();
-  controller.abort();
-  const abortRes = await dsh.emitToolsExecute(
+  let nextCalled = false;
+  const stream = listeners.get("llm/stream")![0].call(
+    undefined,
     {
-      name: "bash",
-      arguments: deepFreeze({ command: `echo ${placeholder}` }),
-      signal: controller.signal,
-      definition: {
-        name: "bash",
-        execute: async () => "never",
-      },
+      provider: "deepseek",
+      model: "deepseek-chat",
+      messages: [{ role: "user", content: "密码泄露" }],
     },
-    async () => ({ isError: false, value: null, content: [] })
+    () => {
+      nextCalled = true;
+      return defaultResponse();
+    }
   );
-  assert.equal(abortRes.isError, true);
-  if (abortRes.isError) {
-    assert.equal(abortRes.error.code, "ABORT_ERR");
-  }
-});
-
-test("llm/stream 最后一道闸门：mask 模式重调度且保留结构字段，block/warn 模式按策略执行", async () => {
-  const signal = new AbortController().signal;
-
-  // 1. mask 模式（默认）
-  const dshMask = setupDshPlugin();
-  const cleanChunks = await collectChunks(
-    dshMask.llmRuntime.stream({
-      provider: "deepseek",
-      model: "deepseek-chat",
-      system: "hello",
-      messages: [{ role: "user", content: "ordinary text" }],
-      tools: [{ name: "check_password", description: "check health" }],
-      signal,
-    })
-  );
-  assert.equal(cleanChunks[cleanChunks.length - 1].reason?.kind, "stop");
-  assert.equal(dshMask.llmSentOptions.length, 1);
-  assert.equal(dshMask.llmSentOptions[0].system, "hello");
-
-  const dirtyChunks = await collectChunks(
-    dshMask.llmRuntime.stream(
-      deepFreeze({
-        provider: "deepseek",
-        model: "deepseek-chat",
-        system: "包含密码的提示词",
-        messages: [
-          {
-            role: "user",
-            id: "msg-1",
-            content: [{ type: "text", text: "token=ghp_" + "Z".repeat(36) }],
-          },
-        ],
-        tools: [{ name: "check_password", description: "检查密码强度" }],
-        signal,
-      })
-    )
-  );
-  assert.equal(dirtyChunks[dirtyChunks.length - 1].reason?.kind, "stop");
-  assert.equal(dshMask.llmSentOptions.length, 2);
-  const sent = dshMask.llmSentOptions[1];
-  assert.equal(sent.provider, "deepseek");
-  assert.equal(sent.model, "deepseek-chat");
-  assert.equal(sent.signal, signal);
-  assert.equal(sent.tools![0].name, "check_password");
-  assert.doesNotMatch(sent.tools![0].description!, /密码/);
-  assert.doesNotMatch(sent.system!, /密码/);
-  assert.equal((sent.messages[0] as any).role, "user");
-  assert.equal((sent.messages[0] as any).id, "msg-1");
-  assert.doesNotMatch(JSON.stringify(sent.messages[0]), /ghp_/);
-
-  // 2. block 模式
-  const dshBlock = setupDshPlugin({ llmGuardMode: "block" });
-  const blockedChunks = await collectChunks(
-    dshBlock.llmRuntime.stream({
-      provider: "deepseek",
-      model: "deepseek-chat",
-      messages: [{ role: "user", content: "密码泄露" }],
-    })
-  );
-  assert.equal(dshBlock.llmSentOptions.length, 0);
-  assert.equal(blockedChunks[0].type, "finish");
-  assert.equal(blockedChunks[0].reason?.kind, "error");
-
-  // 3. warn 模式
-  const dshWarn = setupDshPlugin({ llmGuardMode: "warn" });
-  const warnChunks = await collectChunks(
-    dshWarn.llmRuntime.stream({
-      provider: "deepseek",
-      model: "deepseek-chat",
-      messages: [{ role: "user", content: "密码泄露" }],
-    })
-  );
-  assert.equal(warnChunks[warnChunks.length - 1].reason?.kind, "stop");
-  assert.equal(dshWarn.warnings.length, 1);
-  assert.equal(dshWarn.llmSentOptions.length, 1);
+  const chunks = await collectChunks(stream);
+  assert.equal(nextCalled, false);
+  assert.equal(warnings.length, 1);
+  assert.equal(chunks[0].type, "finish");
+  assert.equal(chunks[0].reason?.kind, "error");
+  assert.equal(chunks[0].reason?.failure?.code, "WORD_MASK_BLOCKED");
 });
 
 test("dsh /word-mask 斜杠命令与 Cordis config 覆盖保留到 reload", async () => {
@@ -571,47 +552,4 @@ test("dsh /word-mask 斜杠命令与 Cordis config 覆盖保留到 reload", asyn
   await cmd.handler({ rawInput: "reload" });
   const testAfterReload = await cmd.handler({ rawInput: "test Cordis覆盖词" });
   assert.doesNotMatch(testAfterReload.text ?? "", /Cordis覆盖词/);
-});
-
-test("llm/stream 在 mask 模式下若宿主未提供 runtime.stream，则 fail-closed 阻断请求", async () => {
-  const listeners = new Map<string, Array<(...args: any[]) => any>>();
-  const warnings: string[] = [];
-  apply(
-    {
-      on(event, fn) {
-        const list = listeners.get(event) ?? [];
-        list.push(fn);
-        listeners.set(event, list);
-      },
-      logger: {
-        warn(msg: unknown) {
-          warnings.push(String(msg));
-        },
-      },
-    },
-    { configPath: path.join(tempDir, "nonexistent-failclosed.json") }
-  );
-
-  let nextCalled = false;
-  const stream = listeners.get("llm/stream")![0].call(
-    undefined,
-    {
-      provider: "deepseek",
-      model: "deepseek-chat",
-      messages: [{ role: "user", content: "密码泄露" }],
-    },
-    () => {
-      nextCalled = true;
-      return {
-        async *[Symbol.asyncIterator]() {
-          yield { type: "finish", reason: { kind: "stop" } };
-        },
-      };
-    }
-  );
-  const chunks = await collectChunks(stream);
-  assert.equal(nextCalled, false);
-  assert.equal(chunks[0].type, "finish");
-  assert.equal(chunks[0].reason?.kind, "error");
-  assert.equal(warnings.length, 1);
 });

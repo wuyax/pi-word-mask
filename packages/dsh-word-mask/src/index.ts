@@ -8,21 +8,19 @@ import {
   safeEquals,
 } from "../../core/src/index.ts";
 import type {
-  AssembledContext,
-  AssembleContext,
+  CommandsServiceLike,
   ContentBlock,
   CordisContextLike,
   DshWordMaskPluginConfig,
   GenerateOptions,
   LlmRuntimeLike,
+  LoggerLike,
   PostToolDecision,
-  PreStepDecision,
-  PreStepPayload,
-  PromptAssembly,
   StreamChunk,
-  ToolDispatchExecution,
   ToolExecution,
   ToolExecutionResult,
+  ToolHistoryLike,
+  ToolSchemaLike,
 } from "./types.ts";
 
 export const name = "dsh-word-mask";
@@ -53,6 +51,45 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+/**
+ * Cordis 的 service 必须通过 `ctx.get(name)` 或 `inject` 访问；直接读
+ * `ctx.commands` / `ctx.llm` 会在未 inject 时抛错。这里统一做可选访问。
+ */
+function optionalService<T>(ctx: CordisContextLike, name: string): T | undefined {
+  const getter = (ctx as { get?: (key: string) => unknown }).get;
+  if (typeof getter === "function") {
+    try {
+      const value = getter.call(ctx, name);
+      if (value !== undefined) return value as T;
+    } catch {
+      // fall through to direct property access
+    }
+  }
+  try {
+    return (ctx as unknown as Record<string, unknown>)[name] as T | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 图片 / 文件附件里的 `attachmentId`、`mediaType`、尺寸等是 provider 解析附件所需的
+ * 结构字段，不能被打码；只有用户可见的文件名可能包含敏感信息。
+ */
+function maskAttachment(engine: MaskEngine, attachment: unknown): unknown {
+  if (!isPlainRecord(attachment)) {
+    return engine.transformDeep(attachment, "mask");
+  }
+  const out: Record<string, unknown> = { ...attachment };
+  if (typeof attachment.name === "string") {
+    const maskedName = engine.mask(attachment.name);
+    if (maskedName !== attachment.name) {
+      out.name = maskedName;
+    }
+  }
+  return safeEquals(out, attachment) ? attachment : out;
+}
+
 function maskContentBlock(engine: MaskEngine, block: unknown): unknown {
   if (typeof block === "string") return engine.mask(block);
   if (!isPlainRecord(block)) return engine.transformDeep(block, "mask");
@@ -61,6 +98,11 @@ function maskContentBlock(engine: MaskEngine, block: unknown): unknown {
   for (const [key, value] of Object.entries(block)) {
     if (STRUCTURAL_KEYS.has(key) && typeof value === "string") {
       out[key] = value;
+    } else if (
+      (block.type === "image" || block.type === "file") &&
+      key === "attachment"
+    ) {
+      out[key] = maskAttachment(engine, value);
     } else {
       out[key] = engine.transformDeep(value, "mask");
     }
@@ -95,62 +137,77 @@ function maskMessagesList<T>(engine: MaskEngine, messages: readonly T[]): { chan
   };
 }
 
-function maskContextEntry(
-  engine: MaskEngine,
-  entry: string | AssembledContext
-): string | AssembledContext {
-  if (typeof entry === "string") return engine.mask(entry);
-  if (!isPlainRecord(entry)) return engine.transformDeep(entry, "mask");
-
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(entry)) {
-    if (STRUCTURAL_KEYS.has(key) && typeof value === "string") {
-      out[key] = value;
-    } else if (key === "content" && Array.isArray(value)) {
-      out[key] = value.map((item) => maskContentBlock(engine, item));
-    } else {
-      out[key] = engine.transformDeep(value, "mask");
-    }
-  }
-  return out as AssembledContext;
-}
-
-function maskPromptAssembly(engine: MaskEngine, assembly: PromptAssembly): PromptAssembly {
-  const patch: PromptAssembly = {};
+function maskToolSchema(engine: MaskEngine, tool: ToolSchemaLike): ToolSchemaLike {
   let changed = false;
+  const out: ToolSchemaLike = { ...tool };
 
-  if (Array.isArray(assembly.sections)) {
-    const maskedSections = assembly.sections.map((section) => {
-      if (!section || typeof section !== "object" || typeof section.text !== "string") {
-        return section;
-      }
-      const maskedText = engine.mask(section.text);
-      if (maskedText === section.text) return section;
+  if (typeof tool.description === "string") {
+    const maskedDescription = engine.mask(tool.description);
+    if (maskedDescription !== tool.description) {
+      out.description = maskedDescription;
       changed = true;
-      return { ...section, text: maskedText };
-    });
-    if (changed) patch.sections = maskedSections;
-  }
-
-  if (Array.isArray(assembly.contexts)) {
-    const maskedContexts = assembly.contexts.map((item) => maskContextEntry(engine, item));
-    if (!safeEquals(maskedContexts, assembly.contexts)) {
-      changed = true;
-      patch.contexts = maskedContexts;
     }
   }
 
-  if (isPlainRecord(assembly.variables)) {
-    const maskedVars = engine.transformDeep(assembly.variables, "mask");
-    if (!safeEquals(maskedVars, assembly.variables)) {
+  if (tool.parameters !== undefined) {
+    const maskedParameters = engine.transformDeep(tool.parameters, "mask");
+    if (!safeEquals(maskedParameters, tool.parameters)) {
+      out.parameters = maskedParameters;
       changed = true;
-      patch.variables = maskedVars;
     }
   }
 
-  return changed ? { ...assembly, ...patch } : assembly;
+  return changed ? out : tool;
 }
 
+function maskToolSchemas(
+  engine: MaskEngine,
+  tools: readonly ToolSchemaLike[]
+): { changed: boolean; tools: ToolSchemaLike[] } {
+  const masked = tools.map((tool) =>
+    tool && typeof tool === "object" ? maskToolSchema(engine, tool) : tool
+  );
+  return { changed: !safeEquals(masked, tools), tools: masked };
+}
+
+function maskToolHistory(
+  engine: MaskEngine,
+  history: ToolHistoryLike
+): ToolHistoryLike {
+  let changed = false;
+  const out: ToolHistoryLike = { ...history };
+
+  if (Array.isArray(history.tools)) {
+    const res = maskToolSchemas(engine, history.tools);
+    if (res.changed) {
+      out.tools = res.tools;
+      changed = true;
+    }
+  }
+
+  if (Array.isArray(history.updates)) {
+    let updatesChanged = false;
+    const updates = history.updates.map((update) => {
+      if (!update || typeof update !== "object") return update;
+      if (!Array.isArray(update.additions)) return update;
+      const res = maskToolSchemas(engine, update.additions);
+      if (!res.changed) return update;
+      updatesChanged = true;
+      return { ...update, additions: res.tools };
+    });
+    if (updatesChanged) {
+      out.updates = updates;
+      changed = true;
+    }
+  }
+
+  return changed ? out : history;
+}
+
+/**
+ * 把一次 provider 请求里所有会离开本机的内容都过一遍。
+ * 只保留 provider / model / signal / sessionId 这类结构字段。
+ */
 function maskGenerateOptions(
   engine: MaskEngine,
   options: GenerateOptions
@@ -175,19 +232,32 @@ function maskGenerateOptions(
   }
 
   if (Array.isArray(options.tools)) {
-    let toolsChanged = false;
-    const maskedTools = options.tools.map((tool) => {
-      if (!tool || typeof tool !== "object" || typeof tool.description !== "string") {
-        return tool;
-      }
-      const maskedDesc = engine.mask(tool.description);
-      if (maskedDesc === tool.description) return tool;
-      toolsChanged = true;
-      return { ...tool, description: maskedDesc };
-    });
-    if (toolsChanged) {
+    const res = maskToolSchemas(engine, options.tools);
+    if (res.changed) {
       changed = true;
-      patch.tools = maskedTools;
+      patch.tools = res.tools;
+    }
+  }
+
+  if (options.toolHistory) {
+    const maskedHistory = maskToolHistory(engine, options.toolHistory);
+    if (!safeEquals(maskedHistory, options.toolHistory)) {
+      changed = true;
+      patch.toolHistory = maskedHistory;
+    }
+  }
+
+  if (Array.isArray(options.stop)) {
+    let stopChanged = false;
+    const stop = options.stop.map((item) => {
+      if (typeof item !== "string") return item;
+      const masked = engine.mask(item);
+      if (masked !== item) stopChanged = true;
+      return masked;
+    });
+    if (stopChanged) {
+      changed = true;
+      patch.stop = stop;
     }
   }
 
@@ -200,53 +270,97 @@ function maskGenerateOptions(
   };
 }
 
-function normalizeRenderedContent(rendered: unknown, fallbackValue: unknown): ContentBlock[] {
-  if (Array.isArray(rendered)) {
-    return rendered as ContentBlock[];
-  }
-  if (typeof rendered === "string") {
-    return [{ type: "text", text: rendered }];
-  }
-  if (fallbackValue === undefined) {
-    return [{ type: "text", text: "" }];
-  }
-  if (typeof fallbackValue === "string") {
-    return [{ type: "text", text: fallbackValue }];
-  }
-  try {
-    return [{ type: "text", text: JSON.stringify(fallbackValue) ?? String(fallbackValue) }];
-  } catch {
-    return [{ type: "text", text: String(fallbackValue) }];
-  }
-}
-
-function isAbortError(err: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  if (!err || typeof err !== "object") return false;
-  const record = err as { name?: unknown; code?: unknown };
-  return record.name === "AbortError" || record.code === "ABORT_ERR";
-}
-
 function createErrorStream(message: string): AsyncIterable<StreamChunk> {
   return {
     async *[Symbol.asyncIterator]() {
       yield {
         type: "finish",
-        reason: { kind: "error", message },
+        reason: {
+          kind: "error",
+          failure: {
+            message,
+            code: "WORD_MASK_BLOCKED",
+          },
+        },
       };
     },
   };
 }
 
 /**
- * DeepSeek Harness (dsh) Cordis 文字打码插件。
+ * provider 返回的 tool-call 参数里可能带着本会话的占位符。
+ * 在 chunk 流离开本插件前，只对白名单工具把占位符还原成真实值，
+ * 这样本地工具拿到的是真实参数，而 provider 从未见过明文。
+ */
+function restoreToolCallBlock(
+  engine: MaskEngine,
+  block: ContentBlock,
+  logger?: LoggerLike
+): ContentBlock {
+  if (block.type !== "tool-call") return block;
+  const toolName = typeof block.name === "string" ? block.name : "";
+  if (!toolName || !engine.canRestoreTool(toolName)) return block;
+
+  const rawArguments = block.arguments;
+  if (typeof rawArguments !== "string" || !containsMaskToken(rawArguments)) {
+    return block;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(rawArguments);
+    const restored = engine.transformDeep(parsed, "restore");
+    if (safeEquals(restored, parsed)) return block;
+    const serialized = JSON.stringify(restored);
+    return serialized === undefined ? block : { ...block, arguments: serialized };
+  } catch {
+    logger?.warn?.(
+      `[dsh-word-mask] 工具 ${toolName} 的参数不是合法 JSON，未还原其中的占位符`
+    );
+    return block;
+  }
+}
+
+/**
+ * 只包装响应流，不改变请求流；`block-end` 是 DSH 组装 tool-call 的权威块，
+ * 因此在这里还原一次即可。
+ */
+function restoreToolCallsInStream(
+  engine: MaskEngine,
+  stream: AsyncIterable<StreamChunk>,
+  logger?: LoggerLike
+): AsyncIterable<StreamChunk> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for await (const chunk of stream) {
+        if (
+          chunk &&
+          chunk.type === "block-end" &&
+          chunk.block &&
+          chunk.block.type === "tool-call"
+        ) {
+          const restored = restoreToolCallBlock(engine, chunk.block, logger);
+          yield restored === chunk.block ? chunk : { ...chunk, block: restored };
+        } else {
+          yield chunk;
+        }
+      }
+    },
+  };
+}
+
+/**
+ * DeepSeek Harness (dsh) 的 provider-only 文字打码插件。
+ *
+ * 目标只有一个：发往 provider 的请求中不出现明文。
+ * 会话日志、UI、模型上下文可以保留明文，以便用户和模型正常阅读与编辑。
  *
  * 数据流：
- *   用户输入            --[agent/pre-step]-->        模型上下文与会话日志（占位符）
- *   系统提示词/上下文   --[system-prompt/assemble]--> 模型上下文（占位符）
- *   白名单工具参数      --[tools/execute]-->         本地工具（仅含占位符时还原真实值）
- *   工具输出结果        --[tools/post-execute]-->    模型上下文与会话日志（占位符）
- *   最终 LLM 请求       --[llm/stream]-->            provider（最后一道闸门）
+ *   用户输入 / 系统提示词 / 历史消息 / 工具结果
+ *     --[llm/stream: mask]--> provider（强制闸门）
+ *   provider 返回的 tool-call 参数
+ *     --[llm/stream: restore]--> 白名单本地工具
+ *   本地工具输出
+ *     --[tools/post-execute: mask]--> 模型上下文（可选，仅为了减少二次泄露）
  */
 export function apply(ctx: CordisContextLike, config: DshWordMaskPluginConfig = {}): void {
   const { configPath, ...overrides } = config ?? {};
@@ -258,94 +372,75 @@ export function apply(ctx: CordisContextLike, config: DshWordMaskPluginConfig = 
 
   const sanitizedRequests = new WeakSet<object>();
 
-  // 1. 用户输入进入 session 与模型前打码。
+  // 唯一强制闸门：只要插件处于启用状态，任何发往 provider 的请求都必须先过这里。
+  // `mask.payload` 在 DSH 中不再作为关闭闸门的开关，避免配置失误导致明文外发。
   ctx.on(
-    "agent/pre-step",
-    async (_payload: PreStepPayload, next: () => Promise<PreStepDecision>): Promise<PreStepDecision> => {
-      const decision = await next();
-      if (!engine.canMaskInput() || !decision || decision.kind !== "enter") {
-        return decision;
+    "llm/stream",
+    function (
+      this: LlmRuntimeLike | undefined,
+      options: GenerateOptions,
+      next: () => AsyncIterable<StreamChunk>
+    ): AsyncIterable<StreamChunk> {
+      if (
+        !engine.isEnabled() ||
+        !options ||
+        typeof options !== "object" ||
+        Array.isArray(options)
+      ) {
+        return next();
       }
-      if (!Array.isArray(decision.messages)) {
-        return decision;
+
+      // 这是本插件自己重新调度进来的请求：外层调用会负责包装响应流，
+      // 这里直接继续到真正的 adapter，避免双重包装。
+      if (sanitizedRequests.has(options)) {
+        return next();
       }
-      const res = maskMessagesList(engine, decision.messages);
-      if (!res.changed) return decision;
-      return { ...decision, messages: res.messages };
+
+      const logger = optionalService<LoggerLike>(ctx, "logger");
+      const { changed, masked } = maskGenerateOptions(engine, options);
+      const mode = engine.getLlmGuardMode();
+
+      if (!changed) {
+        // 请求本身不含明文，但响应里仍可能有需要还原的 tool-call 占位符。
+        return restoreToolCallsInStream(engine, next(), logger);
+      }
+
+      if (mode === "warn") {
+        const msg =
+          "[dsh-word-mask] llm/stream 检测到未打码敏感信息，已打码后放行（warn 模式不再发送明文）";
+        if (logger?.warn) logger.warn(msg);
+        else console.warn(msg);
+      }
+
+      if (mode === "block") {
+        return createErrorStream(
+          "[dsh-word-mask] 检测到未打码敏感信息，已拦截发往模型的请求"
+        );
+      }
+
+      const llmService = optionalService<LlmRuntimeLike>(ctx, "llm");
+      const runtime: LlmRuntimeLike | null =
+        this && typeof this.stream === "function"
+          ? this
+          : llmService && typeof llmService.stream === "function"
+            ? llmService
+            : null;
+
+      if (!runtime) {
+        const msg =
+          "[dsh-word-mask] llm/stream 检测到未打码敏感信息但宿主未提供可重调度 runtime.stream，已阻断请求防止明文泄露";
+        if (logger?.warn) logger.warn(msg);
+        else console.warn(msg);
+        return createErrorStream(msg);
+      }
+
+      sanitizedRequests.add(masked);
+      return restoreToolCallsInStream(engine, runtime.stream(masked), logger);
     }
   );
 
-  // 2. 系统提示词、动态上下文与模板变量在装配完成后打码（保留 section.name / order / complete 等元数据）。
-  ctx.on(
-    "system-prompt/assemble",
-    async (
-      _assembly: PromptAssembly,
-      _context: AssembleContext,
-      next: () => Promise<PromptAssembly>
-    ): Promise<PromptAssembly> => {
-      const assembled = await next();
-      if (!engine.canMaskSystemPrompt() || !assembled || typeof assembled !== "object") {
-        return assembled;
-      }
-      return maskPromptAssembly(engine, assembled);
-    }
-  );
-
-  // 3. 白名单本地工具执行前，仅在参数包含本会话占位符时还原真实值并调用底层 tool definition。
-  //    不含占位符、未命中白名单、或未开启还原开关时，原样透传给 next()。
-  ctx.on(
-    "tools/execute",
-    async (
-      exec: ToolDispatchExecution,
-      next: () => Promise<ToolExecutionResult>
-    ): Promise<ToolExecutionResult> => {
-      if (!engine.canRestoreTool(exec.name)) {
-        return next();
-      }
-      if (exec.arguments === undefined || exec.arguments === null || !containsMaskToken(exec.arguments)) {
-        return next();
-      }
-      if (!exec.definition || typeof exec.definition.execute !== "function") {
-        return next();
-      }
-
-      const restoredArgs = engine.transformDeep(exec.arguments, "restore");
-      if (safeEquals(restoredArgs, exec.arguments)) {
-        return next();
-      }
-
-      if (exec.signal?.aborted) {
-        return {
-          isError: true,
-          error: { message: "Tool execution aborted", code: "ABORT_ERR" },
-          content: [{ type: "text", text: "Tool execution aborted" }],
-        };
-      }
-
-      try {
-        const value = await exec.definition.execute(restoredArgs, exec);
-        const rendered =
-          typeof exec.definition.output?.render === "function"
-            ? exec.definition.output.render(restoredArgs, value)
-            : undefined;
-        return {
-          isError: false,
-          value,
-          content: normalizeRenderedContent(rendered, value),
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        const aborted = isAbortError(err, exec.signal);
-        return {
-          isError: true,
-          error: aborted ? { message, code: "ABORT_ERR" } : { message },
-          content: [{ type: "text", text: message }],
-        };
-      }
-    }
-  );
-
-  // 4. 工具执行结果回到模型前打码，严格保持 PostToolDecision 中 content 与 value 的互斥约定。
+  // 工具输出回到模型前打码；这是可选的纵深防御。
+  // provider 侧仍由 llm/stream 兜底，因此即使这里被关闭也不会把明文发给 provider。
   ctx.on(
     "tools/post-execute",
     async (
@@ -441,65 +536,10 @@ export function apply(ctx: CordisContextLike, config: DshWordMaskPluginConfig = 
     }
   );
 
-  // 5. 最后一道闸门：LLM 流式请求发出前扫描整个 GenerateOptions（使用普通函数以保留 this 绑定）。
-  ctx.on(
-    "llm/stream",
-    function (
-      this: LlmRuntimeLike | undefined,
-      options: GenerateOptions,
-      next: () => AsyncIterable<StreamChunk>
-    ): AsyncIterable<StreamChunk> {
-      if (
-        !engine.canMaskPayload() ||
-        !options ||
-        typeof options !== "object" ||
-        sanitizedRequests.has(options)
-      ) {
-        return next();
-      }
-
-      const { changed, masked } = maskGenerateOptions(engine, options);
-      if (!changed) {
-        return next();
-      }
-
-      const mode = engine.getLlmGuardMode();
-      if (mode === "warn") {
-        const msg = "[dsh-word-mask] llm/stream 检测到未打码敏感信息（warn 模式放行）";
-        if (ctx.logger?.warn) ctx.logger.warn(msg);
-        else console.warn(msg);
-        return next();
-      }
-
-      if (mode === "block") {
-        return createErrorStream(
-          "[dsh-word-mask] 检测到未打码敏感信息，已拦截发往模型的请求"
-        );
-      }
-
-      const runtime: LlmRuntimeLike | null =
-        this && typeof this.stream === "function"
-          ? this
-          : ctx.llm && typeof ctx.llm.stream === "function"
-            ? ctx.llm
-            : null;
-
-      if (runtime) {
-        sanitizedRequests.add(masked);
-        return runtime.stream(masked);
-      }
-
-      const warnMsg =
-        "[dsh-word-mask] llm/stream 检测到未打码敏感信息但宿主未提供可重调度 runtime.stream，已阻断请求防止明文泄露";
-      if (ctx.logger?.warn) ctx.logger.warn(warnMsg);
-      else console.warn(warnMsg);
-      return createErrorStream(warnMsg);
-    }
-  );
-
-  // 6. 注册 /word-mask 斜杠命令。
-  if (ctx.commands && typeof ctx.commands.register === "function") {
-    ctx.commands.register({
+  // 注册 /word-mask 斜杠命令。
+  const commands = optionalService<CommandsServiceLike>(ctx, "commands");
+  if (commands && typeof commands.register === "function") {
+    commands.register({
       definitionId: "dsh-word-mask:word-mask",
       name: "word-mask",
       description: "文字打码：/word-mask [status|on|off|reload|reset|rules|test <文本>]",
