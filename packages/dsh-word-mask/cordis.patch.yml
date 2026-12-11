@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-word-mask
+      name: dsh-word-mask
+      config:
+        enabled: true

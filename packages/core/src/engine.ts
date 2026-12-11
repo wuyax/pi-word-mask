@@ -7,8 +7,9 @@ import {
   DEFAULT_TERMS,
   type PatternRule,
 } from "./rules.ts";
+import { TOKEN_RE, TOKEN_SOURCE } from "./utils.ts";
 
-export const DEFAULT_RESTORE_TOOLS = [
+export const DEFAULT_PI_RESTORE_TOOLS: readonly string[] = [
   "bash",
   "powershell",
   "read",
@@ -18,6 +19,28 @@ export const DEFAULT_RESTORE_TOOLS = [
   "find",
   "ls",
 ];
+
+export const DEFAULT_RESTORE_TOOLS = DEFAULT_PI_RESTORE_TOOLS;
+
+export const DEFAULT_DSH_RESTORE_TOOLS: readonly string[] = [
+  "bash",
+  "pwsh",
+  "powershell",
+  "read",
+  "write",
+  "edit",
+  "apply_patch",
+  "glob",
+  "grep",
+  "view",
+  "create",
+  "str_replace",
+  "insert",
+  "find",
+  "ls",
+];
+
+export type LlmGuardMode = "mask" | "block" | "warn";
 
 export interface WordMaskConfig {
   /** 总开关 */
@@ -30,6 +53,10 @@ export interface WordMaskConfig {
   extraTerms?: string[];
   /** 允许在执行前把占位符还原成真实值的本地工具白名单 */
   restoreTools?: string[];
+  /** 是否在白名单工具执行前自动还原参数中的占位符（默认 true） */
+  restoreToolArgs?: boolean;
+  /** LLM 请求兜底网关遇到未打码敏感信息时的处理策略（默认 "mask"） */
+  llmGuardMode?: LlmGuardMode;
   /** 按规则 id 禁用内置规则 */
   disabledRules?: string[];
   /** 追加自定义正则规则 */
@@ -40,11 +67,17 @@ export interface WordMaskConfig {
     toolResults?: boolean;
     context?: boolean;
     systemPrompt?: boolean;
-    /** 发送 HTTP 请求前对整个 payload 做最后一次打码 */
+    /** 发送请求前对整个 payload / options 做最后一次打码 */
     payload?: boolean;
   };
   /** 占位符保管库上限，超出后淘汰最早的条目 */
   maxVaultSize?: number;
+}
+
+export interface MaskEngineOptions {
+  configPath?: string;
+  defaultRestoreTools?: readonly string[];
+  overrides?: Partial<WordMaskConfig>;
 }
 
 interface CompiledRule {
@@ -57,6 +90,8 @@ interface ResolvedConfig {
   enabled: boolean;
   terms: string[];
   restoreTools: string[];
+  restoreToolArgs: boolean;
+  llmGuardMode: LlmGuardMode;
   disabledRules: string[];
   extraRules: PatternRule[];
   mask: {
@@ -72,10 +107,6 @@ interface ResolvedConfig {
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-
-// 占位符必须是 opaque 的：不能把敏感词写进 token，否则 provider 的子串过滤仍会命中
-const TOKEN_SOURCE = String.raw`\[MASK:(?:[A-Za-z0-9_]+:)?\d+\]`;
-const TOKEN_RE = /\[MASK:(?:[A-Za-z0-9_]+:)?\d+\]/i;
 
 /** 结构化数据里这些键名对应的字符串值直接视为秘密。 */
 const SENSITIVE_KEY_RE =
@@ -123,6 +154,31 @@ function resolveTerms(raw: WordMaskConfig): string[] {
   return [...termMap.values()];
 }
 
+const APPEND_ARRAY_KEYS = new Set(["extraTerms", "disabledRules", "extraRules"]);
+
+function mergeConfig(
+  base: WordMaskConfig,
+  overrides?: Partial<WordMaskConfig>
+): WordMaskConfig {
+  if (!overrides) return base;
+  const merged: WordMaskConfig = { ...base };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) continue;
+    if (key === "mask" && typeof value === "object" && value !== null) {
+      merged.mask = { ...base.mask, ...value };
+    } else if (APPEND_ARRAY_KEYS.has(key) && Array.isArray(value)) {
+      const existing = (base as Record<string, unknown>)[key];
+      (merged as Record<string, unknown>)[key] = [
+        ...(Array.isArray(existing) ? existing : []),
+        ...value,
+      ];
+    } else {
+      (merged as Record<string, unknown>)[key] = value;
+    }
+  }
+  return merged;
+}
+
 export function defaultConfigPath(): string {
   return process.env.PI_WORD_MASK_CONFIG
     ? path.resolve(process.env.PI_WORD_MASK_CONFIG)
@@ -148,7 +204,6 @@ class TokenVault {
   private seq = 0;
   private readonly seed: string;
   private evicted = 0;
-
   private maxSize: number;
 
   constructor(maxSize: number) {
@@ -156,6 +211,7 @@ class TokenVault {
     // session-scoped random seed: opaque, unpredictable placeholders
     this.seed = randomBytes(4).toString("base64url").replace(/[^A-Za-z0-9_]/g, "x");
   }
+
   public setMaxSize(size: number): void {
     this.maxSize = Math.max(10, Math.floor(size));
     while (this.tokenToValue.size > this.maxSize) {
@@ -203,8 +259,8 @@ class TokenVault {
   public evictedCount(): number {
     return this.evicted;
   }
+
   public restore(text: string): string {
-    // 兼容旧格式 [MASK:TAG:n] 与本会话新格式 [MASK:n]
     return text.replace(/\[MASK:(?:[A-Za-z0-9_]+:)?\d+\]/g, (token) => {
       return this.tokenToValue.get(token) ?? token;
     });
@@ -218,7 +274,8 @@ function isDangerousPattern(pattern: string): boolean {
   // (a+)+ / (a*)* / (x+)+ 等：组内以量词收尾且组外再套量词
   if (/[+*]\)\s*[+*]/.test(pattern)) return true;
   // 量词叠加（a++ / a*+ 等非法写法）
-  if (/[+*][+*]/.test(pattern)) return true;  return false;
+  if (/[+*][+*]/.test(pattern)) return true;
+  return false;
 }
 
 /** 单次 mask() 中所有规则替换回调的执行预算，防止长文本或异常正则拖垮调用。 */
@@ -230,16 +287,26 @@ export class MaskEngine {
   private literalRegex: RegExp | null = null;
   private literalTerms: string[] = [];
   private vault: TokenVault;
+  private readonly defaultRestoreTools: readonly string[];
+  private readonly overrides?: Partial<WordMaskConfig>;
   public readonly configPath: string;
 
-  constructor(configPath = defaultConfigPath()) {
-    this.configPath = configPath;
+  constructor(configPathOrOptions: string | MaskEngineOptions = defaultConfigPath()) {
+    const opts: MaskEngineOptions =
+      typeof configPathOrOptions === "string"
+        ? { configPath: configPathOrOptions }
+        : configPathOrOptions;
+
+    this.configPath = opts.configPath ?? defaultConfigPath();
+    this.defaultRestoreTools = opts.defaultRestoreTools ?? DEFAULT_RESTORE_TOOLS;
+    this.overrides = opts.overrides;
     this.vault = new TokenVault(1000);
     this.reload();
   }
 
   public reload(): void {
-    const raw = readConfigFile(this.configPath);
+    const fileRaw = readConfigFile(this.configPath);
+    const raw = mergeConfig(fileRaw, this.overrides);
     const disabled = new Set(Array.isArray(raw.disabledRules) ? raw.disabledRules : []);
     const extraRules = Array.isArray(raw.extraRules)
       ? raw.extraRules.filter(
@@ -253,7 +320,12 @@ export class MaskEngine {
       terms: resolveTerms(raw),
       restoreTools: Array.isArray(raw.restoreTools)
         ? raw.restoreTools
-        : [...DEFAULT_RESTORE_TOOLS],
+        : [...this.defaultRestoreTools],
+      restoreToolArgs: raw.restoreToolArgs ?? true,
+      llmGuardMode:
+        raw.llmGuardMode === "block" || raw.llmGuardMode === "warn"
+          ? raw.llmGuardMode
+          : "mask",
       disabledRules: [...disabled],
       extraRules,
       mask: {
@@ -262,7 +334,7 @@ export class MaskEngine {
         context: raw.mask?.context ?? true,
         systemPrompt: raw.mask?.systemPrompt ?? true,
         payload: raw.mask?.payload ?? true,
-        },
+      },
       maxVaultSize: raw.maxVaultSize ?? 1000,
     };
 
@@ -344,8 +416,20 @@ export class MaskEngine {
     return this.config.enabled && this.config.mask.payload;
   }
 
+  public canRestoreToolArgs(): boolean {
+    return this.config.enabled && this.config.restoreToolArgs;
+  }
+
   public canRestoreTool(toolName: string): boolean {
-    return this.config.enabled && this.config.restoreTools.includes(toolName);
+    return (
+      this.config.enabled &&
+      this.config.restoreToolArgs &&
+      this.config.restoreTools.includes(toolName)
+    );
+  }
+
+  public getLlmGuardMode(): LlmGuardMode {
+    return this.config.llmGuardMode;
   }
 
   /** 打码一段文本，返回替换后的文本。 */
@@ -368,18 +452,18 @@ export class MaskEngine {
 
         if (group === 0) return this.vault.tokenize(match);
 
-      const captured = args[group - 1];
-      if (typeof captured !== "string" || captured.length === 0 || TOKEN_RE.test(captured)) {
-        return match;
-      }
-      const offset = match.indexOf(captured);
-      if (offset < 0) return match;
-      return (
-        match.slice(0, offset) +
-        this.vault.tokenize(captured) +
-        match.slice(offset + captured.length)
-      );
-    });
+        const captured = args[group - 1];
+        if (typeof captured !== "string" || captured.length === 0 || TOKEN_RE.test(captured)) {
+          return match;
+        }
+        const offset = match.indexOf(captured);
+        if (offset < 0) return match;
+        return (
+          match.slice(0, offset) +
+          this.vault.tokenize(captured) +
+          match.slice(offset + captured.length)
+        );
+      });
     }
 
     if (this.literalRegex) {
@@ -401,6 +485,7 @@ export class MaskEngine {
     }
     return output;
   }
+
   public restore(text: string): string {
     if (!this.config.enabled || !text) return text;
     return this.vault.restore(text);
@@ -474,6 +559,8 @@ export class MaskEngine {
       vaultSize: this.vault.size(),
       evicted: this.vault.evictedCount(),
       restoreTools: this.config.restoreTools,
+      restoreToolArgs: this.config.restoreToolArgs,
+      llmGuardMode: this.config.llmGuardMode,
       disabledRules: this.config.disabledRules,
       mask: this.config.mask,
     };

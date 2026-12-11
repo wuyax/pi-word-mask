@@ -1,0 +1,13 @@
+{
+  "name": "@word-mask/core",
+  "version": "1.0.0",
+  "description": "word-mask 核心打码与还原引擎（供 pi-word-mask 与 dsh-word-mask 共用）",
+  "type": "module",
+  "private": true,
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "default": "./dist/index.js"
+    }
+  }
+}

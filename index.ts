@@ -1,1 +1,1 @@
-export { default } from "./src/word-mask.ts";
+export { default } from "./packages/pi-word-mask/src/index.ts";

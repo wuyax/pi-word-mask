@@ -3,7 +3,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
-import { MaskEngine } from "../src/engine.ts";
+import {
+  DEFAULT_DSH_RESTORE_TOOLS,
+  MaskEngine,
+  containsMaskToken,
+  executeWordMaskCommand,
+} from "../packages/core/src/index.ts";
 
 // 以下样例全部在运行时拼接生成合成占位值，不含任何真实凭据，避免触发静态扫描误报。
 const SAMPLES = {
@@ -293,4 +298,97 @@ test("项目模板 config/word-mask.json 可正常加载且包含 29 个默认�
   const engine = new MaskEngine(configPath);
   assert.equal((engine.getStats() as any).terms, 29);
   assert.doesNotMatch(engine.mask("包含密码和 token"), /密码|token/i);
+});
+
+
+test("MaskEngineOptions 支持默认白名单、配置覆盖合并及 reload 保留覆盖", () => {
+  const configPath = path.join(tempDir, "overrides.json");
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      enabled: true,
+      mask: { input: false, toolResults: true },
+      extraTerms: ["文件中的词"],
+    }),
+    "utf-8"
+  );
+
+  const engine = new MaskEngine({
+    configPath,
+    defaultRestoreTools: DEFAULT_DSH_RESTORE_TOOLS,
+    overrides: {
+      mask: { input: true },
+      llmGuardMode: "block",
+    },
+  });
+
+  assert.equal(engine.canMaskInput(), true);
+  assert.equal(engine.canMaskToolResults(), true);
+  assert.equal(engine.canMaskPayload(), true);
+  assert.equal(engine.canRestoreTool("str_replace"), true);
+  assert.equal(engine.getLlmGuardMode(), "block");
+  assert.doesNotMatch(engine.mask("包含文件中的词"), /文件中的词/);
+
+  const placeholder = engine.mask(SAMPLES.github);
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      enabled: true,
+      mask: { input: false, toolResults: false },
+    }),
+    "utf-8"
+  );
+  engine.reload();
+
+  assert.equal(engine.canMaskInput(), true);
+  assert.equal(engine.canMaskToolResults(), false);
+  assert.equal(engine.getLlmGuardMode(), "block");
+  assert.equal(engine.restore(placeholder), SAMPLES.github);
+});
+
+test("restoreToolArgs=false 关闭所有白名单工具参数还原", () => {
+  const engine = engineWith({ restoreToolArgs: false });
+  assert.equal(engine.canRestoreToolArgs(), false);
+  assert.equal(engine.canRestoreTool("bash"), false);
+  assert.equal(engine.canRestoreTool("edit"), false);
+  assert.equal((engine.getStats() as any).restoreToolArgs, false);
+});
+
+test("containsMaskToken 支持嵌套结构与循环引用防护", () => {
+  assert.equal(containsMaskToken("plain text"), false);
+  assert.equal(containsMaskToken({ a: [1, "hello [MASK:abc:1]"] }), true);
+  const cyclic: Record<string, unknown> = { a: "no token" };
+  cyclic.self = cyclic;
+  assert.equal(containsMaskToken(cyclic), false);
+});
+
+test("executeWordMaskCommand 正确处理全部子命令", () => {
+  const engine = engineWith();
+  const masked = engine.mask("密码");
+  assert.notEqual(masked, "密码");
+
+  assert.equal(executeWordMaskCommand(engine, "off").level, "warning");
+  assert.equal(engine.isEnabled(), false);
+
+  assert.equal(executeWordMaskCommand(engine, "on").level, "info");
+  assert.equal(engine.isEnabled(), true);
+
+  const testEmpty = executeWordMaskCommand(engine, "test   ");
+  assert.equal(testEmpty.level, "warning");
+
+  const testOk = executeWordMaskCommand(engine, "test 包含密码");
+  assert.equal(testOk.level, "info");
+  assert.doesNotMatch(testOk.text, /密码/);
+
+  const rulesOut = executeWordMaskCommand(engine, "rules");
+  assert.match(rulesOut.text, /private_key_block/);
+
+  const statusOut = executeWordMaskCommand(engine, "status");
+  assert.match(statusOut.text, /状态: 开启/);
+
+  assert.equal(executeWordMaskCommand(engine, "reload").level, "info");
+  assert.equal(engine.restore(masked), "密码");
+
+  assert.equal(executeWordMaskCommand(engine, "reset").level, "warning");
+  assert.equal(engine.restore(masked), masked);
 });

@@ -1,10 +1,15 @@
 {
-  "name": "pi-word-mask",
+  "name": "word-mask-monorepo",
   "version": "1.0.0",
-  "description": "pi-agent 文字打码扩展：遮盖开发场景常见敏感信息，并仅在白名单本地工具执行前还原",
+  "description": "面向 pi-agent 与 DeepSeek Harness (dsh) 的文字打码插件套件：遮盖开发场景常见敏感信息，并仅在白名单本地工具执行前还原",
   "type": "module",
   "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
-    "test": "node --experimental-strip-types --test tests/*.test.ts"
+    "build": "node scripts/build.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:all": "npm run build && npm test"
   }
 }

@@ -1,5 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MaskEngine } from "./engine.ts";
+import {
+  DEFAULT_PI_RESTORE_TOOLS,
+  MaskEngine,
+  defaultConfigPath,
+  executeWordMaskCommand,
+  safeEquals,
+} from "../../core/src/index.ts";
 
 /**
  * pi-agent 文字打码扩展。
@@ -11,31 +17,11 @@ import { MaskEngine } from "./engine.ts";
  *   系统提示词 / 历史消息 --mask--> 模型上下文（兜底）
  *   HTTP payload --mask--> provider（最后一道闸门）
  */
-
-function truncate(value: string, max = 400): string {
-  return value.length > max ? `${value.slice(0, max)}…（已截断）` : value;
-}
-
-/**
- * 序列化比较的容错版本：BigInt / 循环引用等 JSON.stringify 会抛错。
- * 任一序列化失败时视为“有变化”，避免异常中断 hook 链。
- */
-function safeSerialize(value: unknown): string | null {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return null;
-  }
-}
-
-function safeEquals(a: unknown, b: unknown): boolean {
-  const sa = safeSerialize(a);
-  if (sa === null) return false;
-  return sa === safeSerialize(b);
-}
-
 export default function wordMaskExtension(pi: ExtensionAPI): void {
-  const engine = new MaskEngine();
+  const engine = new MaskEngine({
+    configPath: defaultConfigPath(),
+    defaultRestoreTools: DEFAULT_PI_RESTORE_TOOLS,
+  });
 
   // 用户输入进入模型前打码。input 事件的对象每轮重建，必须返回 transform。
   pi.on("input", async (event) => {
@@ -112,61 +98,10 @@ export default function wordMaskExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("word-mask", {
-    description: "文字打码：/word-mask [status|on|off|reload|rules|test <文本>]",
+    description: "文字打码：/word-mask [status|on|off|reload|reset|rules|test <文本>]",
     handler: async (args, ctx) => {
-      const raw = (args ?? "").trim();
-      const [command, ...rest] = raw.split(/\s+/);
-      const sub = (command ?? "").toLowerCase();
-
-      if (sub === "on") {
-        engine.setEnabled(true);
-        ctx.ui.notify("word-mask 已开启", "info");
-        return;
-      }
-      if (sub === "off") {
-        engine.setEnabled(false);
-        ctx.ui.notify("word-mask 已关闭（本次会话）", "warning");
-        return;
-      }
-      if (sub === "reload") {
-        engine.reload();
-        ctx.ui.notify("word-mask 配置已重新加载", "info");
-        return;
-      }
-      if (sub === "res" + "et") {
-        engine.resetVault();
-        ctx.ui.notify("word-mask 占位符保管库已清空", "warning");
-        return;
-      }
-      if (sub === "rules") {
-        const rules = engine.listRules();
-        const lines = rules.map(
-          (rule) => `${rule.enabled ? "✓" : "✗"} ${rule.id} (${rule.tag}) ${rule.label}`
-        );
-        ctx.ui.notify(truncate(lines.join("\n"), 3000), "info");
-        return;
-      }
-      if (sub === "test") {
-        const sample = rest.join(" ");
-        if (!sample) {
-          ctx.ui.notify("用法: /word-mask test <待打码文本>", "warning");
-          return;
-        }
-        ctx.ui.notify(engine.mask(sample), "info");
-        return;
-      }
-
-      const stats = engine.getStats();
-      ctx.ui.notify(
-        [
-          `状态: ${stats.enabled ? "开启" : "关闭"}`,
-          `生效规则: ${stats.rules} / 字面词: ${stats.terms}`,
-          `占位符数量: ${stats.vaultSize}`,
-          `配置文件: ${stats.configPath}${stats.configExists ? "" : "（不存在，使用内置默认）"}`,
-          "用法: /word-mask [status|on|off|reload|rules|test <文本>]",
-        ].join("\n"),
-        "info"
-      );
+      const result = executeWordMaskCommand(engine, args ?? "");
+      ctx.ui.notify(result.text, result.level);
     },
   });
 }

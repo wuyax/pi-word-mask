@@ -1,10 +1,18 @@
-# pi-word-mask
+# word-mask（pi-agent & DeepSeek Harness 双插件套件）
 
-面向 `pi-coding-agent` 的文字打码扩展：在文本进入模型上下文或发往模型服务商（provider）前，自动将敏感词、密钥凭据、个人隐私信息与内网地址替换为**会话级不透明占位符** `[MASK:<seed>:<seq>]`，并仅在白名单本地工具执行前还原真实值。
+面向 **`pi-coding-agent`** 与 **DeepSeek Harness (`@deepseek-ai/dsh`)** 的文字打码扩展套件：在文本进入模型上下文、会话日志或发往模型服务商（provider）前，自动将敏感词、密钥凭据、个人隐私信息与内网地址替换为**会话级不透明占位符** `[MASK:<seed>:<seq>]`，并仅在白名单本地工具执行前还原真实值。
+
+仓库采用 Monorepo 结构，构建产物包含两个独立且自包含的插件包：
+
+- [packages/pi-word-mask](packages/pi-word-mask/README.md)：用于 `pi-coding-agent` 的扩展插件（根目录 [index.ts](index.ts) 保持向后兼容转发）。
+- [packages/dsh-word-mask](packages/dsh-word-mask/README.md)：用于 DeepSeek Harness (`dsh`) 的 Cordis 插件 Bundle（含 `cordis.patch.yml`）。
+- [packages/core](packages/core/package.json)：两插件共用的核心引擎（`MaskEngine`、`TokenVault`、`BUILTIN_RULES`、`DEFAULT_TERMS`、通用 `/word-mask` 命令处理器）。
+
+---
 
 ## 工作原理
 
-扩展通过以下 Hook 拦截完整数据流，确保真实敏感内容只留在本地内存 `TokenVault` 中，不会泄露给模型或 provider：
+### pi-agent 数据流
 
 ```text
 用户输入        --[input: mask]-->                模型上下文（占位符）
@@ -15,13 +23,45 @@
 完整请求载荷    --[before_provider_request: mask]--> provider（最后一道闸门）
 ```
 
+### DeepSeek Harness (`dsh`) 数据流
+
+```text
+用户输入        --[agent/pre-step: mask]-->           会话日志 & 模型上下文（占位符）
+系统提示词      --[system-prompt/assemble: mask]-->   PromptAssembly（占位符）
+本地工具参数    --[tools/execute: restore]-->         白名单本地工具（仅含占位符时还原真实值）
+本地工具输出    --[tools/post-execute: mask]-->       PostToolDecision（占位符）
+最终请求载荷    --[llm/stream: mask / block / warn]--> provider（最后一道闸门）
+```
+
 ### 读写文件闭环示例
 
 同一明文在当前会话中会复用同一个占位符，因此可以在敏感词被打码的情况下正常修改本地文档：
 
-1. 工具读取文档 `"需用户输入密码"` → `tool_result` 将 `"密码"` 替换为 `[MASK:a1b2c3:1]`，模型看到 `"需用户输入[MASK:a1b2c3:1]"`。
-2. 用户发送指令 `"把「需用户输入密码」改为「需要用户输入密码」"` → `input` 复用同一占位符，模型看到 `"把「需用户输入[MASK:a1b2c3:1]」改为「需要用户输入[MASK:a1b2c3:1]」"`。
-3. 模型调用 `edit` / `write` → `tool_call`（命中白名单）在工具执行前将占位符还原为 `"密码"`，最终准确匹配并写入 `"需要用户输入密码"`。
+1. 工具读取文档 `"需用户输入密码"` → 输出打码将 `"密码"` 替换为 `[MASK:a1b2c3:1]`，模型看到 `"需用户输入[MASK:a1b2c3:1]"`。
+2. 用户发送指令 `"把「需用户输入密码」改为「需要用户输入密码」"` → 输入打码复用同一占位符，模型看到 `"把「需用户输入[MASK:a1b2c3:1]」改为「需要用户输入[MASK:a1b2c3:1]」"`。
+3. 模型调用 `edit` / `write` → 命中白名单后在本地工具执行前将占位符还原为 `"密码"`，最终准确匹配并写入 `"需要用户输入密码"`。
+
+---
+
+## 安装与使用
+
+### 构建自包含产物
+
+```bash
+npm run build
+```
+
+构建后，`packages/pi-word-mask/dist/` 与 `packages/dsh-word-mask/dist/` 均包含完整的编译结果与内联 `core/` 模块，可直接独立安装，无需额外运行 `npm install`。
+
+### 安装到 pi-agent
+
+指向仓库根目录（向后兼容 [index.ts](index.ts)）或 [packages/pi-word-mask](packages/pi-word-mask/package.json) 即可。
+
+### 安装到 DeepSeek Harness (`dsh`)
+
+```bash
+dsh plugin --profile web add ./packages/dsh-word-mask
+```
 
 ---
 
@@ -56,49 +96,10 @@
 
 ## 配置说明
 
-默认配置文件路径为 `~/.pi/agent/word-mask.json`，也可以通过环境变量 `PI_WORD_MASK_CONFIG` 指定自定义路径；如果配置文件不存在，将使用全部内置默认配置。项目内提供了配置模板 [config/word-mask.json](config/word-mask.json)。
+- **pi-agent 默认路径**：`~/.pi/agent/word-mask.json`（可通过 `PI_WORD_MASK_CONFIG` 覆盖）
+- **DeepSeek Harness (`dsh`) 默认路径**：`~/.dsh/word-mask.json`（可通过 `DSH_WORD_MASK_CONFIG` 或 `cordis.patch.yml` 中的 `config.configPath` 覆盖；`cordis.patch.yml` 的 `config` 字段会叠加覆盖 JSON 配置）
 
-```json
-{
-  "enabled": true,
-  "terms": [
-    "密码",
-    "口令",
-    "密钥"
-  ],
-  "extraTerms": [
-    "内部项目代号"
-  ],
-  "restoreTools": [
-    "bash",
-    "powershell",
-    "read",
-    "write",
-    "edit",
-    "grep",
-    "find",
-    "ls"
-  ],
-  "disabledRules": [],
-  "extraRules": [
-    {
-      "id": "corp_project",
-      "label": "项目代号",
-      "pattern": "PROJECT-ALPHA-\\d+",
-      "flags": "g",
-      "tag": "PROJECT"
-    }
-  ],
-  "mask": {
-    "input": true,
-    "toolResults": true,
-    "context": true,
-    "systemPrompt": true,
-    "payload": true
-  },
-  "maxVaultSize": 1000
-}
-```
+项目内提供了配置模板：[config/word-mask.json](config/word-mask.json) 与 [packages/dsh-word-mask/config/word-mask.json](packages/dsh-word-mask/config/word-mask.json)。
 
 ### 字段说明
 
@@ -107,7 +108,9 @@
 | `enabled` | `boolean` | `true` | 扩展总开关。 |
 | `terms` | `string[] \| Record<string, string>` | 内置 29 词 | 传入 `string[]` 时**覆盖**默认字面词表（`[]` 可清空）；省略时使用 `DEFAULT_TERMS`。同时兼容旧版对象格式及 `dictionary` 字段（值为 `""` 可禁用对应默认词）。 |
 | `extraTerms` | `string[]` | `[]` | 在默认词表或 `terms` 基础上追加敏感词（大小写不敏感去重）。 |
-| `restoreTools` | `string[]` | `["bash", "powershell", "read", "write", "edit", "grep", "find", "ls"]` | 允许在 `tool_call` 执行前将占位符还原为真实值的本地工具白名单。 |
+| `restoreTools` | `string[]` | 见各插件默认 | 允许在执行前将占位符还原为真实值的本地工具白名单。 |
+| `restoreToolArgs` | `boolean` | `true` | 是否启用白名单工具参数自动还原（在 `dsh` 中设为 `false` 可退化为纯打码模式）。 |
+| `llmGuardMode` | `"mask" \| "block" \| "warn"` | `"mask"` | `dsh` `llm/stream` 最后一道闸门发现未打码敏感信息时的策略。 |
 | `disabledRules` | `string[]` | `[]` | 按规则 `id` 禁用指定内置规则或追加规则。 |
 | `extraRules` | `PatternRule[]` | `[]` | 追加自定义正则规则；加载时会预检嵌套/叠加量词以防灾难性回溯。 |
 | `mask` | `object` | 全部 `true` | 分阶段开关：`input`、`toolResults`、`context`、`systemPrompt`、`payload`。 |
@@ -117,7 +120,7 @@
 
 ## 会话命令
 
-在 `pi` 会话中使用 `/word-mask` 命令进行实时控制与调试：
+在 `pi` 与 `dsh` 会话中均支持 `/word-mask` 命令：
 
 | 命令 | 作用 |
 | --- | --- |
@@ -131,33 +134,32 @@
 
 ---
 
-## 注意事项
-
-- **会话级作用域**：`TokenVault` 仅保存在内存中且每次初始化生成随机 `seed`。重启会话、跨会话恢复历史或执行 `/word-mask reset` 后，旧占位符将无法被还原。
-- **容量上限**：当会话内去重后的敏感值数量超过 `maxVaultSize`（默认 `1000`）时，最早的映射会被淘汰并打印告警日志，被淘汰条目无法再还原。
-- **白名单还原**：只有 `restoreTools` 中的工具参数会在执行前被还原，未在白名单中的工具（例如外部/MCP 工具）会收到打码后的占位符。
-
----
-
 ## 开发与测试
 
 要求支持 `--experimental-strip-types` 的 Node.js 环境（如 Node.js 22.6+）：
 
 ```bash
+npm run build
 npm test
+# 或一键构建并测试
+npm run test:all
 ```
 
 ### 目录结构
 
 ```text
 .
-├── index.ts                 # 扩展入口，导出 wordMaskExtension
-├── config/word-mask.json    # 默认配置模板
-├── src/
-│   ├── rules.ts             # 内置正则规则 (BUILTIN_RULES) 与默认敏感词列表 (DEFAULT_TERMS)
-│   ├── engine.ts            # TokenVault 与 MaskEngine 核心打码/还原引擎
-│   └── word-mask.ts         # pi-coding-agent Hook 挂载与 /word-mask 命令注册
+├── index.ts                           # pi-agent 向后兼容入口
+├── package.json                       # Monorepo workspace 与构建/测试脚本
+├── scripts/build.mjs                  # 零依赖 ESM 构建脚本（生成双插件自包含 dist/）
+├── config/word-mask.json              # 共享配置模板
+├── packages/
+│   ├── core/                          # 共享核心打码/还原引擎与通用命令处理器
+│   ├── pi-word-mask/                  # pi-agent 扩展插件（含独立 package.json 与 dist/）
+│   └── dsh-word-mask/                 # DeepSeek Harness (dsh) 插件 Bundle（含 cordis.patch.yml 与 dist/）
 └── tests/
-    ├── engine.test.ts       # 引擎与规则单元测试
-    └── word-mask.test.ts    # 扩展 Hook 闭环集成测试
+    ├── engine.test.ts                 # core 引擎、规则与命令单元测试
+    ├── pi-word-mask.test.ts           # pi-agent 扩展闭环集成测试
+    ├── dsh-word-mask.test.ts          # dsh Cordis 插件全链路集成测试
+    └── dist-smoke.test.ts             # 编译后双插件 dist/ 自包含加载冒烟测试
 ```

@@ -1,11 +1,11 @@
 /**
- * pi-word-mask 内置敏感信息规则。
+ * word-mask 内置敏感信息规则（供 pi-word-mask 与 dsh-word-mask 共用）。
  *
  * 设计原则（沿用用户原始版本的字面词典语义）：
  * 1. DEFAULT_TERMS 里的敏感词只要出现就打码，包括「密码」这类通用名词本身。
  * 2. 正则规则作为补充，覆盖词典无法穷举的具体值：密钥、连接串、PII、内网地址等。
  * 3. 规则顺序即优先级：先处理结构化的私钥/长 token，再处理通用赋值，最后处理 PII。
- * 4. 所有规则都可以在 ~/.pi/agent/word-mask.json 中按 id 关闭或追加。
+ * 4. 所有规则都可以在配置文件（~/.pi/agent/word-mask.json 或 ~/.dsh/word-mask.json）中按 id 关闭或追加。
  */
 
 export interface PatternRule {

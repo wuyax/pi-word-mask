@@ -1,0 +1,33 @@
+{
+  "name": "dsh-word-mask",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness (dsh) 文字打码插件：遮盖开发场景常见敏感信息，并仅在白名单本地工具执行前还原",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "default": "./dist/index.js"
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "word-mask"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "config",
+    "README.md"
+  ]
+}

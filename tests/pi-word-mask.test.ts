@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
-import wordMaskExtension from "../src/word-mask.ts";
+import wordMaskExtension from "../packages/pi-word-mask/src/index.ts";
+import rootWordMaskExtension from "../index.ts";
 
 type Handler = (event: any, ctx?: any) => Promise<any>;
 
@@ -13,7 +14,10 @@ after(() => {
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
-function setupExtension(config: Record<string, unknown> = {}) {
+function setupExtension(
+  extFn: (pi: any) => void = wordMaskExtension,
+  config: Record<string, unknown> = {}
+) {
   const prevConfigPath = process.env.PI_WORD_MASK_CONFIG;
   const configPath = path.join(tempDir, `config-${Math.random().toString(36).slice(2)}.json`);
   fs.writeFileSync(configPath, JSON.stringify(config), "utf-8");
@@ -34,7 +38,7 @@ function setupExtension(config: Record<string, unknown> = {}) {
   };
 
   try {
-    wordMaskExtension(mockPi as any);
+    extFn(mockPi as any);
   } finally {
     if (prevConfigPath === undefined) {
       delete process.env.PI_WORD_MASK_CONFIG;
@@ -52,6 +56,10 @@ function setupExtension(config: Record<string, unknown> = {}) {
     commands,
   };
 }
+
+test("根入口 index.ts 与 packages/pi-word-mask 保持一致导出", () => {
+  assert.equal(rootWordMaskExtension, wordMaskExtension);
+});
 
 test("文档读写闭环：tool_result 打码与 input 复用同一占位符，edit/write 写文件前正确还原", async () => {
   const ext = setupExtension();
@@ -120,4 +128,26 @@ test("context 与 before_provider_request 正常调用 safeEquals，兼容未改
   assert.ok(payloadWithBigInt);
   assert.equal(payloadWithBigInt.count, 42n);
   assert.doesNotMatch(payloadWithBigInt.messages[0].content, /token/i);
+});
+
+test("/word-mask 命令通过 ctx.ui.notify 输出状态与测试结果", async () => {
+  const ext = setupExtension();
+  const cmd = ext.commands.get("word-mask");
+  assert.ok(cmd);
+
+  const notices: Array<{ text: string; level: string }> = [];
+  const ctx = {
+    ui: {
+      notify(text: string, level: string) {
+        notices.push({ text, level });
+      },
+    },
+  };
+
+  await cmd.handler("status", ctx);
+  assert.match(notices[0].text, /状态: 开启/);
+  assert.equal(notices[0].level, "info");
+
+  await cmd.handler("test 用户密码", ctx);
+  assert.doesNotMatch(notices[1].text, /密码/);
 });
